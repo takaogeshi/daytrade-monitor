@@ -87,6 +87,24 @@
   #divergence{font-size:14px;color:var(--muted);margin-left:10px;}
   #divergence.over{color:var(--bad);font-weight:800;}
   .shifted{color:var(--info);font-weight:700;}
+  #compositeStrip{display:flex;align-items:center;gap:14px;flex-wrap:wrap;
+    background:var(--surface);border:3px solid var(--border);border-radius:14px;
+    padding:12px 18px;margin-bottom:12px;transition:background .3s,border-color .3s;}
+  #compositeStrip .gateLabel{font-size:15px;color:var(--muted);font-weight:700;}
+  #compositeStrip .conds{display:flex;gap:10px;flex-wrap:wrap;}
+  #compositeStrip .cond{font-size:20px;font-weight:800;padding:8px 16px;
+    border-radius:999px;border:2px solid var(--border);color:var(--muted);
+    background:var(--surface2);white-space:nowrap;}
+  #compositeStrip .cond.lit{background:var(--accent);border-color:var(--accent);
+    color:#1a1200;}
+  #compositeStrip .verdict{font-size:30px;font-weight:800;margin-left:auto;
+    white-space:nowrap;color:var(--muted);}
+  #compositeStrip.complete{border-color:var(--accent);background:#3a2a08;}
+  #compositeStrip.complete .verdict{color:var(--accent);}
+  #compositeStrip.valley.complete{border-color:var(--good);background:#0a2a1c;}
+  #compositeStrip.valley.complete .verdict{color:var(--good);}
+  #compositeStrip.valley .cond.lit{background:var(--good);
+    border-color:var(--good);color:#04150c;}
 </style>
 </head>
 <body>
@@ -102,6 +120,12 @@
     <div id="clock">--:--:--</div>
     <div id="priceLine">現在値 <b>-</b></div>
   </div>
+</div>
+
+<div id="compositeStrip">
+  <span class="gateLabel">複合サイン<br>（3条件同時）</span>
+  <span class="conds" id="compositeConds"></span>
+  <span class="verdict" id="compositeVerdict">複合サイン未成立 ― まだ入らない</span>
 </div>
 
 <div id="scenarioBar"></div>
@@ -357,6 +381,20 @@ function render(d){
   } else {
     mb.className = ""; mb.textContent = "";
   }
+  const comp = d.composite || {};
+  const valley = d.state.startsWith("②");
+  const gate = valley ? (comp.mirror || {}) : comp;
+  const condLabels = valley
+    ? [["a","安値更新の失敗"],["b","売り圧力の後退"],["d","VWAP回復"]]
+    : [["a","高値更新の失敗"],["b","出来高ピークアウト"],["d","VWAP割れ"]];
+  $("compositeConds").innerHTML = condLabels.map(([k,label]) =>
+    `<span class="cond${gate[k] ? " lit" : ""}">${gate[k] ? "●" : "○"} ${label}</span>`
+  ).join("");
+  const strip = $("compositeStrip");
+  strip.className = (valley ? "valley" : "") + (gate.complete ? " complete" : "");
+  $("compositeVerdict").textContent = gate.complete
+    ? (valley ? "複合サイン成立 ― 利確＋買い検討" : "複合サイン成立 ― 売り検討")
+    : "複合サイン未成立 ― まだ入らない";
   renderScenario(d);
   drawChart(d);
 }

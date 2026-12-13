@@ -230,6 +230,17 @@ class Monitor:
         self._mountain_last = {"peak": None, "valley": None}
         self.divergence = None
         self._divergence_narrated = False
+        # v2.2 複合サインゲート（選別強化）
+        self.composite = {
+            "a": False, "b": False, "d": False, "complete": False,
+            "mirror": {"a": False, "b": False, "d": False,
+                       "complete": False},
+        }
+        self._composite_narrated = {"peak": False, "valley": False}
+        self.composite_peak_time = None
+        self.composite_peak_price = None
+        self.composite_valley_time = None
+        self.composite_valley_price = None
 
     def narrate(self, text):
         t = self.clock.now().strftime("%H:%M:%S")
@@ -470,6 +481,48 @@ class Monitor:
                 f"シグナル{len(items)}個（{names}）。"
                 "ゾーン到達を待たず実測で判断を。")
 
+    def _composite_gate(self, sig_items):
+        """複合サイン: ①側 a∧b∧d、②側（鏡像）a2∧c2∧d2。
+
+        バックテストで「5項目中3個」の①確認が候補日の96-97%で
+        発生し選別が効いていなかったため、高値更新の失敗・
+        出来高ピークアウト・VWAP割れの3条件同時成立を
+        「入ってよい」ゲートとして分離する。
+        """
+        lit = {s["key"]: bool(s["lit"]) for s in sig_items}
+        mirror = {s["key"]: bool(s["lit"])
+                  for s in self.mirror_signals()}
+        peak = {"a": lit.get("a", False), "b": lit.get("b", False),
+                "d": lit.get("d", False)}
+        peak["complete"] = all(peak.values())
+        valley = {"a": mirror.get("a2", False),
+                  "b": mirror.get("c2", False),
+                  "d": mirror.get("d2", False)}
+        valley["complete"] = all(valley.values())
+        self.composite = dict(peak, mirror=valley)
+        return self.composite
+
+    def _composite_narration(self):
+        """複合サイン成立をフェーズごとに一度だけ実況する。"""
+        comp = self.composite
+        if (self.state in ("①接近", "①確認") and comp["complete"]
+                and not self._composite_narrated["peak"]):
+            self._composite_narrated["peak"] = True
+            self.composite_peak_time = self.clock.now()
+            self.composite_peak_price = self.main.price
+            self.narrate(
+                "複合サイン成立。高値更新の失敗、出来高ピークアウト、"
+                "VWAP割れが揃った。売り検討。")
+        if (self.state in ("②接近", "②確認")
+                and comp["mirror"]["complete"]
+                and not self._composite_narrated["valley"]):
+            self._composite_narrated["valley"] = True
+            self.composite_valley_time = self.clock.now()
+            self.composite_valley_price = self.main.price
+            self.narrate(
+                "複合サイン成立。安値更新の失敗、売り圧力の後退、"
+                "VWAP回復が揃った。利確＋買い検討。")
+
     def evaluate(self):
         cfg = self.config
         m = self.main
@@ -479,6 +532,7 @@ class Monitor:
         if lit > self.max_signal_lit:
             self.max_signal_lit = lit
         price = m.price
+        self._composite_gate(sig_items)
         self._update_divergence(minutes)
         if price is None or self.state in ("シナリオ崩れ", "終了", "見送り"):
             self.mountain = {"peak": False, "valley": False}
@@ -509,10 +563,19 @@ class Monitor:
                 self.peak1_actual = m.high
                 self.peak1_time = m.high_time
                 self.confirm1_time = self.clock.now()
-                self.set_state(
-                    "①確認",
-                    f"高値{m.high:,.0f}円から転換シグナル{lit}個。売り検討。"
-                    f"損切りは{cfg['stopLine']}円超え。")
+                if self.composite["complete"]:
+                    detail = (
+                        f"高値{m.high:,.0f}円から転換シグナル{lit}個、"
+                        "複合サインも成立。売り検討。"
+                        f"損切りは{cfg['stopLine']}円超え。")
+                else:
+                    detail = (
+                        "①確認（弱）。複合サインは未成立。まだ入らない。"
+                        f"高値{m.high:,.0f}円から転換シグナル{lit}個だが、"
+                        "高値更新の失敗・出来高ピークアウト・VWAP割れの"
+                        "3条件が揃うまで待つ。"
+                        f"損切りは{cfg['stopLine']}円超え。")
+                self.set_state("①確認", detail)
         elif self.state == "①確認":
             if price <= cfg["dipHigh"] + 10:
                 self.phase_low = price
@@ -528,10 +591,19 @@ class Monitor:
                 self.dip_actual = self.phase_low or m.low
                 self.dip_time = self.phase_low_time or m.low_time
                 self.confirm2_time = self.clock.now()
-                self.set_state(
-                    "②確認",
-                    f"安値{(self.phase_low or m.low):,.0f}円、"
-                    f"売り尽くしシグナル{mlit}個。利確＋買い検討。")
+                if self.composite["mirror"]["complete"]:
+                    detail = (
+                        f"安値{(self.phase_low or m.low):,.0f}円、"
+                        f"売り尽くしシグナル{mlit}個、"
+                        "複合サインも成立。利確＋買い検討。")
+                else:
+                    detail = (
+                        "②確認（弱）。複合サインは未成立。まだ入らない。"
+                        f"安値{(self.phase_low or m.low):,.0f}円、"
+                        f"売り尽くしシグナル{mlit}個だが、"
+                        "安値更新の失敗・売り圧力の後退・VWAP回復の"
+                        "3条件が揃うまで待つ。")
+                self.set_state("②確認", detail)
             elif minutes > cfg["peak2ByMin"] + 15:
                 self.set_state("シナリオ崩れ",
                                "押し目が深すぎる／長すぎる。③想定を外れた。")
@@ -565,6 +637,7 @@ class Monitor:
                 and minutes > cfg["endMin"]):
             self.set_state("終了",
                            "想定時間帯を終了。持ち越し禁止、手仕舞い確認。")
+        self._composite_narration()
         if self.state not in ("シナリオ崩れ", "終了"):
             self._mountain_check(sig_items)
         else:
@@ -619,6 +692,7 @@ class Monitor:
             "zoneShifted": self.zone_shifted,
             "mountain": self.mountain,
             "divergence": self.divergence,
+            "composite": self.composite,
         }
 
     def apply_scenario(self, scn):
@@ -708,6 +782,12 @@ class Monitor:
             },
             "max_signal_lit": self.max_signal_lit,
             "zone_shift": self.zone_shift,
+            "composite": {
+                "peak": {"time": iso(self.composite_peak_time),
+                         "price": self.composite_peak_price},
+                "valley": {"time": iso(self.composite_valley_time),
+                           "price": self.composite_valley_price},
+            },
             "transitions": self.transitions,
             "narration": self.narration,
         }
