@@ -194,6 +194,7 @@ class Monitor:
         self.transitions = []
         self.max_signal_lit = 0
         self.record_written = False
+        self._base_config = dict(self.config)
         self.reset_session()
 
     def reset_session(self):
@@ -221,6 +222,14 @@ class Monitor:
         self._last_high_narrated = None
         self._last_signal_count = -1
         self._vwap_side = None
+        # v2.1 リアルタイム適応
+        self.zone_shift = 0.0
+        self.zone_shifted = False
+        self._open_anchored = False
+        self.mountain = {"peak": False, "valley": False}
+        self._mountain_last = {"peak": None, "valley": None}
+        self.divergence = None
+        self._divergence_narrated = False
 
     def narrate(self, text):
         t = self.clock.now().strftime("%H:%M:%S")
@@ -241,11 +250,46 @@ class Monitor:
             self.narrate(f"【{new_state}】{detail}")
             self._last_signal_count = -1
 
+    def _anchor_zones_to_open(self, price, minutes):
+        """寄り付き実績でゾーンを再錨する（朝の想定との差を吸収）。"""
+        if self._open_anchored or minutes < 0 or self.state == "見送り":
+            return
+        if self.scenario is None and minutes < 5:
+            return  # シナリオ到着待ち。5分過ぎたら既定ゾーンで再錨する
+        self._open_anchored = True
+        base_open = self._base_config.get("openZone")
+        if not base_open:
+            return
+        raw_shift = price - base_open
+        cap = abs(base_open) * 0.02
+        shift = max(-cap, min(cap, raw_shift))
+        shift = round(shift)  # 1円刻み。微小な差はノイズとして扱う
+        if shift == 0:
+            return
+        self.zone_shift = shift
+        self.zone_shifted = True
+        for key in ("openZone", "peak1Low", "peak1High", "dipLow",
+                    "dipHigh", "peak2Low", "peak2High", "stopLine"):
+            if self._base_config.get(key) is not None:
+                self.config[key] = self._base_config[key] + shift
+        capped = "（調整上限±2%で頭打ち）" if abs(raw_shift) > cap else ""
+        self.narrate(
+            f"寄り付き{price:,.0f}円。想定との差{raw_shift:+,.0f}円で"
+            f"ゾーンを自動調整した（{shift:+,.0f}円）{capped}。"
+            f"①{self.config['peak1Low']:,.0f}–"
+            f"{self.config['peak1High']:,.0f}円 "
+            f"②{self.config['dipLow']:,.0f}–"
+            f"{self.config['dipHigh']:,.0f}円 "
+            f"③{self.config['peak2Low']:,.0f}–"
+            f"{self.config['peak2High']:,.0f}円 "
+            f"損切り{self.config['stopLine']:,.0f}円超え。")
+
     def on_main_trade(self, price, size):
         now = self.clock.now()
         minutes = self.clock.minutes_since_open()
         prev_high = self.main.high
         self.main.on_trade(now, minutes, price, size)
+        self._anchor_zones_to_open(price, minutes)
         if self.state in ("③接近", "③確認"):
             if self.phase_high is None or price > self.phase_high:
                 self.phase_high = price
@@ -340,6 +384,92 @@ class Monitor:
              "value": f"VWAP {m.vwap:,.0f}円" if m.vwap else "-"},
         ]
 
+    def scenario_path_points(self):
+        """シナリオ経路（分, 価格）。調整済みゾーンを使う。"""
+        cfg = self.config
+        open_p = cfg["openZone"]
+        peak1_mid = (cfg["peak1Low"] + cfg["peak1High"]) / 2
+        dip_mid = (cfg["dipLow"] + cfg["dipHigh"]) / 2
+        peak2_mid = (cfg["peak2Low"] + cfg["peak2High"]) / 2
+        pattern = (self.scenario or {}).get("pattern", "B")
+        if pattern == "A":
+            # 型A: ギャップダウン→急落→戻り山→押し目→一段高い二回目の山
+            return [
+                [0, open_p],
+                [10, min(cfg["dipLow"], open_p - (peak1_mid - open_p))],
+                [25, peak1_mid],
+                [35, dip_mid],
+                [55, peak2_mid],
+                [90, peak2_mid - (peak2_mid - dip_mid) / 2],
+            ]
+        return [
+            [0, open_p],
+            [10, peak1_mid],
+            [25, dip_mid],
+            [55, peak2_mid],
+            [90, dip_mid],
+        ]
+
+    def _update_divergence(self, minutes):
+        """シナリオ経路との乖離（円・%）。朝の読みと実勢のずれ自体を情報にする。"""
+        price = self.main.price
+        if price is None or minutes < 0 or minutes > 90 \
+                or self.state == "見送り":
+            self.divergence = None
+            return
+        expected = interp(self.scenario_path_points(), minutes)
+        yen = price - expected
+        mat = (self.scenario or {}).get("material", {})
+        exp_range = mat.get("expected_range_yen")
+        if not exp_range:
+            exp_range = max(
+                self.config["peak1High"] - self.config["dipLow"], 1)
+        threshold = exp_range / 2
+        over = abs(yen) > threshold
+        self.divergence = {
+            "yen": round(yen, 1),
+            "pct": round(yen / expected * 100, 2) if expected else None,
+            "expected": round(expected, 1),
+            "threshold": round(threshold, 1),
+            "over": over,
+        }
+        if over and not self._divergence_narrated:
+            self._divergence_narrated = True
+            self.narrate(
+                f"シナリオ経路から大きく乖離している"
+                f"（{yen:+,.0f}円、想定{expected:,.0f}円）。"
+                "朝の読みと実勢がずれている。ゾーンより実測を優先。")
+
+    def _mountain_check(self, sig_items):
+        """ゾーン非依存の山・谷検知。状態機械には干渉しない。"""
+        now = self.clock.now()
+        m = self.main
+        lit_items = [s for s in sig_items if s["lit"]]
+        mirror_lit = [s for s in self.mirror_signals() if s["lit"]]
+        peak_cond = bool(
+            len(lit_items) >= 3 and m.price and m.high
+            and m.price >= m.high * 0.997
+            and self.state not in ("①確認", "③確認"))
+        valley_cond = bool(
+            len(mirror_lit) >= 2 and m.price and m.low
+            and m.price <= m.low * 1.003
+            and self.state != "②確認")
+        self.mountain = {"peak": peak_cond, "valley": valley_cond}
+        for side, cond, items, label in (
+                ("peak", peak_cond, lit_items, "山"),
+                ("valley", valley_cond, mirror_lit, "谷")):
+            if not cond:
+                continue
+            last = self._mountain_last[side]
+            if last and (now - last).total_seconds() < 180:
+                continue
+            self._mountain_last[side] = now
+            names = "、".join(s["label"].split("（")[0] for s in items)
+            self.narrate(
+                f"シナリオ外の{label}形成の兆候：{m.price:,.0f}円、"
+                f"シグナル{len(items)}個（{names}）。"
+                "ゾーン到達を待たず実測で判断を。")
+
     def evaluate(self):
         cfg = self.config
         m = self.main
@@ -349,7 +479,9 @@ class Monitor:
         if lit > self.max_signal_lit:
             self.max_signal_lit = lit
         price = m.price
+        self._update_divergence(minutes)
         if price is None or self.state in ("シナリオ崩れ", "終了", "見送り"):
+            self.mountain = {"peak": False, "valley": False}
             return sig_items, aux
         if (self.state in ("待機", "①接近", "①確認")
                 and price > cfg["stopLine"]
@@ -433,6 +565,10 @@ class Monitor:
                 and minutes > cfg["endMin"]):
             self.set_state("終了",
                            "想定時間帯を終了。持ち越し禁止、手仕舞い確認。")
+        if self.state not in ("シナリオ崩れ", "終了"):
+            self._mountain_check(sig_items)
+        else:
+            self.mountain = {"peak": False, "valley": False}
         return sig_items, aux
 
     def payload(self):
@@ -440,13 +576,7 @@ class Monitor:
         cfg = self.config
         m, p, f = self.main, self.peer, self.futures
         minutes = self.clock.minutes_since_open()
-        scenario_path = [
-            [0, cfg["openZone"]],
-            [7, (cfg["peak1Low"] + cfg["peak1High"]) / 2],
-            [22, (cfg["dipLow"] + cfg["dipHigh"]) / 2],
-            [55, (cfg["peak2Low"] + cfg["peak2High"]) / 2],
-            [cfg["endMin"], cfg["dipHigh"]],
-        ]
+        scenario_path = self.scenario_path_points()
         return {
             "badge": self.badge,
             "sim": self.sim,
@@ -485,6 +615,10 @@ class Monitor:
                 "peak2": self.peak2_actual,
             },
             "scenario": scenario_summary(self.scenario),
+            "zoneShift": self.zone_shift,
+            "zoneShifted": self.zone_shifted,
+            "mountain": self.mountain,
+            "divergence": self.divergence,
         }
 
     def apply_scenario(self, scn):
@@ -516,6 +650,7 @@ class Monitor:
         for k, v in updates.items():
             if v is not None and k in self.config:
                 self.config[k] = v
+        self._base_config = dict(self.config)
         self.reset_session()
         mat = scn.get("material", {})
         if scn.get("judgement") == "見送る日":
@@ -572,6 +707,7 @@ class Monitor:
                 "peak2": lag(self.confirm3_time, self.peak2_time),
             },
             "max_signal_lit": self.max_signal_lit,
+            "zone_shift": self.zone_shift,
             "transitions": self.transitions,
             "narration": self.narration,
         }
@@ -592,6 +728,7 @@ class Monitor:
         for k, v in new_cfg.items():
             if k in self.config and v is not None:
                 self.config[k] = v
+        self._base_config = dict(self.config)
         self.reset_session()
         self.narration = []
         self.narrate("設定を更新し、セッションをリセットした。")
@@ -704,6 +841,12 @@ def interp(path, x):
 
 async def sim_task(monitor):
     rng = random.Random(5802)
+    open_offset = float(os.environ.get("SIM_OPEN_OFFSET", "0") or 0)
+    # シナリオ取り込み前に寄り付き再錨が走らないよう待つ（最大5秒）
+    for _ in range(50):
+        if monitor.scenario is not None:
+            break
+        await asyncio.sleep(0.1)
     monitor.clock.start_sim()
     monitor.narrate(
         "シミュレーション開始。寄り付き想定1450円、鏡像シナリオを再生する。")
@@ -713,7 +856,7 @@ async def sim_task(monitor):
         if minutes > 95:
             await asyncio.sleep(1.0)
             continue
-        base = interp(SIM_PATH, minutes)
+        base = interp(SIM_PATH, minutes) + open_offset
         slope = interp(SIM_PATH, minutes + 1) - base
         if minutes < 10:
             vol_factor = 1.6

@@ -78,6 +78,15 @@
   #skipOverlay .big{font-size:64px;font-weight:800;letter-spacing:.06em;}
   #skipOverlay .why{color:var(--muted);font-size:18px;max-width:720px;
     line-height:1.9;margin-top:14px;}
+  #mountainBadge{display:none;border-radius:12px;padding:10px 16px;
+    margin-bottom:12px;font-size:19px;font-weight:800;text-align:center;}
+  #mountainBadge.peak{display:block;background:#3a2a08;color:var(--accent);
+    border:2px solid var(--accent);}
+  #mountainBadge.valley{display:block;background:#0a2a1c;color:var(--good);
+    border:2px solid var(--good);}
+  #divergence{font-size:14px;color:var(--muted);margin-left:10px;}
+  #divergence.over{color:var(--bad);font-weight:800;}
+  .shifted{color:var(--info);font-weight:700;}
 </style>
 </head>
 <body>
@@ -86,7 +95,8 @@
   <div>
     <div id="state">接続中…</div>
     <div class="sub"><span id="symbolLine">5802 住友電工</span>
-      <span class="badge" id="badge">-</span></div>
+      <span class="badge" id="badge">-</span>
+      <span id="divergence"></span></div>
   </div>
   <div class="clockbox">
     <div id="clock">--:--:--</div>
@@ -95,6 +105,8 @@
 </div>
 
 <div id="scenarioBar"></div>
+
+<div id="mountainBadge"></div>
 
 <div id="skipOverlay">
   <div class="big">本日は見送り</div>
@@ -192,6 +204,9 @@ function renderScenario(d){
     ` ／ CMEギャップ ${fmtPct(m.cmeGapPct)}` +
     (m.expectedRangeYen ? `　想定値幅 ${m.expectedRangeYen}円` : "") +
     (scn.sharesGuide ? `　株数目安 ${scn.sharesGuide}株` : "") +
+    (d.zoneShifted
+      ? `　<span class="shifted">ゾーン調整済み（寄り付き差 ${d.zoneShift>=0?"+":""}${d.zoneShift}円）</span>`
+      : "") +
     (m.summaryJa ? `<div class="summary">${m.summaryJa}</div>` : "") +
     (scn.invalidationJa ? `<div class="summary">無効化：${scn.invalidationJa}</div>` : "");
   const skip = scn.judgement === "見送る日";
@@ -322,6 +337,25 @@ function render(d){
       const el = $("cfg_"+key);
       if (document.activeElement !== el) el.value = d.config[key];
     }
+  }
+  const div = d.divergence, divEl = $("divergence");
+  if (div){
+    divEl.textContent =
+      `シナリオ乖離 ${div.yen>=0?"+":""}${div.yen}円 ` +
+      `(${div.pct>=0?"+":""}${div.pct}%)`;
+    divEl.className = div.over ? "over" : "";
+  } else {
+    divEl.textContent = ""; divEl.className = "";
+  }
+  const mb = $("mountainBadge"), mt = d.mountain || {};
+  if (mt.peak){
+    mb.className = "peak";
+    mb.textContent = "シナリオ外の山形成の兆候 ― ゾーン到達を待たず実測で判断を";
+  } else if (mt.valley){
+    mb.className = "valley";
+    mb.textContent = "シナリオ外の谷形成の兆候 ― ゾーン到達を待たず実測で判断を";
+  } else {
+    mb.className = ""; mb.textContent = "";
   }
   renderScenario(d);
   drawChart(d);
