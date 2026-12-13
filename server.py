@@ -1,0 +1,999 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+デイトレ実況モニター（読み取り専用）
+
+- IB Gateway API から気配・約定を「観測のみ」する。発注系APIは一切呼ばない。
+- ブラウザ表示: http://127.0.0.1:18765 （WebSocket は 18766）
+- テスト用シミュレーション: python server.py --sim [--speed 60]
+
+v2: 朝のシナリオ（scenario.json）をGitHubから自動取得し、自己更新と
+答え合わせ記録まで無人で回す。TAKAOはURLを開くだけ。
+判定はルールベースで根拠（シグナル5項目）を画面に開示する。
+最終判断は人間が行う。本アプリは発注しない。
+"""
+
+import argparse
+import asyncio
+import datetime
+import json
+import math
+import os
+import random
+import signal
+import subprocess
+import threading
+import time
+import urllib.request
+from collections import deque
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+try:
+    from websockets.asyncio.server import serve as ws_serve
+except ImportError:  # 古い websockets 向け
+    from websockets import serve as ws_serve
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+STATIC_DIR = os.path.join(BASE_DIR, "static")
+HTTP_PORT = 18765
+WS_PORT = 18766
+JST = datetime.timezone(datetime.timedelta(hours=9))
+SCENARIO_URL = os.environ.get(
+    "SCENARIO_URL",
+    "https://raw.githubusercontent.com/takaogeshi/daytrade-monitor"
+    "/main/scenario.json")
+RECORDS_DIR = os.environ.get(
+    "RECORDS_DIR", os.path.join(BASE_DIR, "records"))
+AUTO_MODE = os.environ.get("DAYTRADE_AUTO") == "1"  # launchd起動時
+
+DEFAULT_CONFIG = {
+    "symbol": "5802",
+    "peerSymbol": "5803",
+    "openZone": 1450,
+    "peak1Low": 1470,
+    "peak1High": 1480,
+    "peak1ByMin": 15,
+    "dipLow": 1440,
+    "dipHigh": 1450,
+    "peak2Low": 1465,
+    "peak2High": 1475,
+    "peak2ByMin": 60,
+    "stopLine": 1485,
+    "shares": 200,
+    "lossLimit": -30000,
+    "endMin": 90,
+}
+
+
+class Clock:
+    """実時刻(JST) またはシミュレーション時刻を返す。"""
+
+    def __init__(self, sim=False, speed=60.0):
+        self.sim = sim
+        self.speed = speed
+        self._sim_start_real = None
+        self._sim_base = None
+
+    def start_sim(self):
+        today = datetime.datetime.now(JST).date()
+        self._sim_base = datetime.datetime.combine(
+            today, datetime.time(9, 0), tzinfo=JST)
+        self._sim_start_real = datetime.datetime.now(JST)
+
+    def now(self):
+        if self.sim and self._sim_base is not None:
+            elapsed = (datetime.datetime.now(JST)
+                       - self._sim_start_real).total_seconds()
+            return self._sim_base + datetime.timedelta(
+                seconds=elapsed * self.speed)
+        return datetime.datetime.now(JST)
+
+    def minutes_since_open(self):
+        n = self.now()
+        open_dt = n.replace(hour=9, minute=0, second=0, microsecond=0)
+        return (n - open_dt).total_seconds() / 60.0
+
+
+class SymbolState:
+    def __init__(self, symbol):
+        self.symbol = symbol
+        self.price = None
+        self.bid = None
+        self.ask = None
+        self.prev_trade_price = None
+        self.high = None
+        self.high_time = None
+        self.low = None
+        self.low_time = None
+        self.open_price = None
+        self.vwap_pv = 0.0
+        self.vwap_v = 0.0
+        self.trades = deque()
+        self.minute_vol = {}
+        self.peak_minute_vol = 0.0
+        self.chart = []
+        self._last_chart_min = -999
+
+    @property
+    def vwap(self):
+        return self.vwap_pv / self.vwap_v if self.vwap_v > 0 else None
+
+    def on_quote(self, bid, ask):
+        if bid and bid > 0:
+            self.bid = bid
+        if ask and ask > 0:
+            self.ask = ask
+
+    def on_trade(self, now, minutes, price, size):
+        if not price or price <= 0:
+            return
+        size = size or 0
+        agg = 0
+        if self.ask and price >= self.ask:
+            agg = 1
+        elif self.bid and price <= self.bid:
+            agg = -1
+        elif self.prev_trade_price is not None:
+            if price > self.prev_trade_price:
+                agg = 1
+            elif price < self.prev_trade_price:
+                agg = -1
+        self.prev_trade_price = price
+        self.price = price
+        if self.open_price is None:
+            self.open_price = price
+        if self.high is None or price > self.high:
+            self.high = price
+            self.high_time = now
+        if self.low is None or price < self.low:
+            self.low = price
+            self.low_time = now
+        if size > 0:
+            self.vwap_pv += price * size
+            self.vwap_v += size
+            mi = int(math.floor(minutes))
+            self.minute_vol[mi] = self.minute_vol.get(mi, 0) + size
+            if self.minute_vol[mi] > self.peak_minute_vol:
+                self.peak_minute_vol = self.minute_vol[mi]
+        self.trades.append((now, price, size, agg))
+        cutoff = now - datetime.timedelta(minutes=10)
+        while self.trades and self.trades[0][0] < cutoff:
+            self.trades.popleft()
+        if minutes - self._last_chart_min >= 1.0 / 12.0:
+            self._last_chart_min = minutes
+            self.chart.append([round(minutes, 2), price,
+                               round(self.vwap, 1) if self.vwap else None])
+            if len(self.chart) > 3000:
+                self.chart = self.chart[-3000:]
+
+    def trailing(self, now, seconds=60):
+        """直近 seconds 秒の出来高と買い成行比率（出来高加重）。"""
+        cutoff = now - datetime.timedelta(seconds=seconds)
+        vol = buy = sell = 0.0
+        for t, _p, size, agg in reversed(self.trades):
+            if t < cutoff:
+                break
+            vol += size
+            if agg > 0:
+                buy += size
+            elif agg < 0:
+                sell += size
+        ratio = buy / (buy + sell) if (buy + sell) > 0 else None
+        return vol, ratio
+
+
+class Monitor:
+    def __init__(self, sim=False, speed=60.0):
+        self.clock = Clock(sim=sim, speed=speed)
+        self.sim = sim
+        self.config = dict(DEFAULT_CONFIG)
+        self.badge = "シミュレーション" if sim else "接続なし"
+        self.narration = []
+        self.scenario = None
+        self.scenario_key = None
+        self.transitions = []
+        self.max_signal_lit = 0
+        self.record_written = False
+        self.reset_session()
+
+    def reset_session(self):
+        cfg = self.config
+        self.main = SymbolState(cfg["symbol"])
+        self.peer = SymbolState(cfg["peerSymbol"])
+        self.futures = SymbolState("N225")
+        self.futures_available = False
+        self.state = "待機"
+        self.state_since = self.clock.now()
+        self.phase_high = None
+        self.phase_high_time = None
+        self.phase_low = None
+        self.phase_low_time = None
+        self._last_vwap_narrated = None
+        self.peak1_actual = None
+        self.dip_actual = None
+        self.peak2_actual = None
+        self.peak1_time = None
+        self.dip_time = None
+        self.peak2_time = None
+        self.confirm1_time = None
+        self.confirm2_time = None
+        self.confirm3_time = None
+        self._last_high_narrated = None
+        self._last_signal_count = -1
+        self._vwap_side = None
+
+    def narrate(self, text):
+        t = self.clock.now().strftime("%H:%M:%S")
+        self.narration.append(f"{t}　{text}")
+        if len(self.narration) > 300:
+            self.narration = self.narration[-300:]
+
+    def set_state(self, new_state, detail=""):
+        if new_state != self.state:
+            self.state = new_state
+            self.state_since = self.clock.now()
+            self.transitions.append({
+                "time": self.clock.now().isoformat(),
+                "state": new_state,
+                "price": self.main.price,
+                "detail": detail,
+            })
+            self.narrate(f"【{new_state}】{detail}")
+            self._last_signal_count = -1
+
+    def on_main_trade(self, price, size):
+        now = self.clock.now()
+        minutes = self.clock.minutes_since_open()
+        prev_high = self.main.high
+        self.main.on_trade(now, minutes, price, size)
+        if self.state in ("③接近", "③確認"):
+            if self.phase_high is None or price > self.phase_high:
+                self.phase_high = price
+                self.phase_high_time = now
+        if self.state == "②接近":
+            if self.phase_low is None or price < self.phase_low:
+                self.phase_low = price
+                self.phase_low_time = now
+        if prev_high is not None and price >= prev_high + 2:
+            if (self._last_high_narrated is None
+                    or (now - self._last_high_narrated).total_seconds() >= 30):
+                self._last_high_narrated = now
+                self.narrate(f"高値更新 {price:,.0f}円。")
+        vw = self.main.vwap
+        if vw and abs(price - vw) >= 2:
+            side = "上" if price >= vw else "下"
+            if self._vwap_side and side != self._vwap_side:
+                if (self._last_vwap_narrated is None
+                        or (now - self._last_vwap_narrated).total_seconds() >= 60):
+                    self._last_vwap_narrated = now
+                    self.narrate(
+                        f"VWAP（{vw:,.0f}円）を"
+                        f"{'上抜け' if side == '上' else '割り込み'}。")
+            self._vwap_side = side
+
+    def signals(self):
+        now = self.clock.now()
+        m = self.main
+        vol60, buy_ratio = m.trailing(now, 60)
+        if self.state in ("③接近", "③確認") and self.phase_high_time:
+            secs_since_high = (now - self.phase_high_time).total_seconds()
+            ref_high = self.phase_high
+        elif m.high_time:
+            secs_since_high = (now - m.high_time).total_seconds()
+            ref_high = m.high
+        else:
+            secs_since_high, ref_high = 0, None
+        sig_a = bool(ref_high and m.price and m.price < ref_high
+                     and secs_since_high >= 180)
+        sig_b = bool(m.peak_minute_vol > 0
+                     and vol60 < 0.55 * m.peak_minute_vol
+                     and self.clock.minutes_since_open() >= 3)
+        sig_c = bool(buy_ratio is not None and buy_ratio < 0.45
+                     and vol60 > 0)
+        sig_d = bool(m.vwap and m.price and m.price < m.vwap)
+        fut_dd = None
+        if self.futures_available and self.futures.high and self.futures.price:
+            fut_dd = ((self.futures.high - self.futures.price)
+                      / self.futures.high * 100)
+        sig_e = bool(fut_dd is not None and fut_dd >= 0.15)
+        items = [
+            {"key": "a", "label": "高値更新の失敗（3分）", "lit": sig_a,
+             "value": f"{int(secs_since_high)}秒"},
+            {"key": "b", "label": "出来高ピークアウト（ピーク比55%未満）",
+             "lit": sig_b,
+             "value": (f"ピーク比{vol60 / m.peak_minute_vol * 100:.0f}%"
+                       if m.peak_minute_vol else "-")},
+            {"key": "c", "label": "約定方向が売り優勢（買い比率45%未満）",
+             "lit": sig_c,
+             "value": (f"買い比率{buy_ratio * 100:.0f}%"
+                       if buy_ratio is not None else "-")},
+            {"key": "d", "label": "VWAP割れ", "lit": sig_d,
+             "value": f"VWAP {m.vwap:,.0f}円" if m.vwap else "-"},
+            {"key": "e", "label": "先物の垂れ（高値から0.15%以上）",
+             "lit": sig_e,
+             "value": f"{fut_dd:.2f}%" if fut_dd is not None else "先物なし"},
+        ]
+        return items, {"vol60": vol60, "buy_ratio": buy_ratio,
+                       "secs_since_high": secs_since_high, "fut_dd": fut_dd}
+
+    def mirror_signals(self):
+        """②確認用: 売り尽くしの兆候（鏡像ロジック）。"""
+        now = self.clock.now()
+        m = self.main
+        _vol60, buy_ratio = m.trailing(now, 60)
+        ref_low = self.phase_low if self.phase_low is not None else m.low
+        ref_low_time = (self.phase_low_time
+                        if self.phase_low_time is not None else m.low_time)
+        secs_since_low = ((now - ref_low_time).total_seconds()
+                          if ref_low_time else 0)
+        return [
+            {"key": "a2", "label": "安値更新の失敗（3分）",
+             "lit": bool(ref_low and m.price and m.price > ref_low
+                         and secs_since_low >= 180),
+             "value": f"{int(secs_since_low)}秒"},
+            {"key": "c2", "label": "売り圧力の後退（買い比率50%以上）",
+             "lit": bool(buy_ratio is not None and buy_ratio >= 0.50),
+             "value": (f"買い比率{buy_ratio * 100:.0f}%"
+                       if buy_ratio is not None else "-")},
+            {"key": "d2", "label": "VWAP回復",
+             "lit": bool(m.vwap and m.price and m.price >= m.vwap),
+             "value": f"VWAP {m.vwap:,.0f}円" if m.vwap else "-"},
+        ]
+
+    def evaluate(self):
+        cfg = self.config
+        m = self.main
+        minutes = self.clock.minutes_since_open()
+        sig_items, aux = self.signals()
+        lit = sum(1 for s in sig_items if s["lit"])
+        if lit > self.max_signal_lit:
+            self.max_signal_lit = lit
+        price = m.price
+        if price is None or self.state in ("シナリオ崩れ", "終了", "見送り"):
+            return sig_items, aux
+        if (self.state in ("待機", "①接近", "①確認")
+                and price > cfg["stopLine"]
+                and m.peak_minute_vol > 0
+                and aux["vol60"] > 0.5 * m.peak_minute_vol):
+            self.set_state(
+                "シナリオ崩れ",
+                f"{cfg['stopLine']}円を出来高を伴って突破。"
+                "売り向かい局面ではない。")
+            return sig_items, aux
+        if self.state == "待機":
+            if price >= cfg["peak1Low"]:
+                self.set_state(
+                    "①接近",
+                    f"{price:,.0f}円、①ゾーン"
+                    f"（{cfg['peak1Low']}–{cfg['peak1High']}円）入り。")
+            elif minutes > cfg["peak1ByMin"] + 15:
+                self.set_state("シナリオ崩れ",
+                               "想定時刻を過ぎても①ゾーンに入らない。①不発。")
+        elif self.state == "①接近":
+            if lit != self._last_signal_count:
+                self._last_signal_count = lit
+                self.narrate(f"転換シグナル {lit}/5 点灯。")
+            if lit >= 3:
+                self.peak1_actual = m.high
+                self.peak1_time = m.high_time
+                self.confirm1_time = self.clock.now()
+                self.set_state(
+                    "①確認",
+                    f"高値{m.high:,.0f}円から転換シグナル{lit}個。売り検討。"
+                    f"損切りは{cfg['stopLine']}円超え。")
+        elif self.state == "①確認":
+            if price <= cfg["dipHigh"] + 10:
+                self.phase_low = price
+                self.phase_low_time = self.clock.now()
+                self.set_state(
+                    "②接近",
+                    f"{price:,.0f}円、押し目ゾーン"
+                    f"（{cfg['dipLow']}–{cfg['dipHigh']}円）接近。")
+        elif self.state == "②接近":
+            mirror = self.mirror_signals()
+            mlit = sum(1 for s in mirror if s["lit"])
+            if mlit >= 2 and price <= cfg["dipHigh"] + 5:
+                self.dip_actual = self.phase_low or m.low
+                self.dip_time = self.phase_low_time or m.low_time
+                self.confirm2_time = self.clock.now()
+                self.set_state(
+                    "②確認",
+                    f"安値{(self.phase_low or m.low):,.0f}円、"
+                    f"売り尽くしシグナル{mlit}個。利確＋買い検討。")
+            elif minutes > cfg["peak2ByMin"] + 15:
+                self.set_state("シナリオ崩れ",
+                               "押し目が深すぎる／長すぎる。③想定を外れた。")
+        elif self.state == "②確認":
+            if price >= cfg["peak2Low"] - 5:
+                self.phase_high = price
+                self.phase_high_time = self.clock.now()
+                self.set_state(
+                    "③接近",
+                    f"{price:,.0f}円、③ゾーン"
+                    f"（{cfg['peak2Low']}–{cfg['peak2High']}円）接近。"
+                    "③は①より一段低い高値が鏡像の含意。")
+            elif minutes > cfg["peak2ByMin"] + 15:
+                self.set_state("終了", "③が来ないまま想定時刻を過ぎた。")
+        elif self.state == "③接近":
+            if lit != self._last_signal_count:
+                self._last_signal_count = lit
+                self.narrate(f"転換シグナル {lit}/5 点灯。")
+            if price >= cfg["peak2Low"] and lit >= 3:
+                self.peak2_actual = self.phase_high
+                self.peak2_time = self.phase_high_time
+                self.confirm3_time = self.clock.now()
+                self.set_state(
+                    "③確認",
+                    f"③高値{self.phase_high:,.0f}円付近で"
+                    f"転換シグナル{lit}個。利確検討。")
+        elif self.state == "③確認":
+            if self.phase_high and price <= self.phase_high - 15:
+                self.set_state("終了", "③から垂れた。シナリオ完了。")
+        if (self.state not in ("シナリオ崩れ", "終了")
+                and minutes > cfg["endMin"]):
+            self.set_state("終了",
+                           "想定時間帯を終了。持ち越し禁止、手仕舞い確認。")
+        return sig_items, aux
+
+    def payload(self):
+        sig_items, aux = self.evaluate()
+        cfg = self.config
+        m, p, f = self.main, self.peer, self.futures
+        minutes = self.clock.minutes_since_open()
+        scenario_path = [
+            [0, cfg["openZone"]],
+            [7, (cfg["peak1Low"] + cfg["peak1High"]) / 2],
+            [22, (cfg["dipLow"] + cfg["dipHigh"]) / 2],
+            [55, (cfg["peak2Low"] + cfg["peak2High"]) / 2],
+            [cfg["endMin"], cfg["dipHigh"]],
+        ]
+        return {
+            "badge": self.badge,
+            "sim": self.sim,
+            "clock": self.clock.now().strftime("%H:%M:%S"),
+            "minutesSinceOpen": round(minutes, 1),
+            "state": self.state,
+            "config": cfg,
+            "main": {
+                "symbol": m.symbol, "price": m.price,
+                "bid": m.bid, "ask": m.ask,
+                "high": m.high, "low": m.low,
+                "vwap": round(m.vwap, 1) if m.vwap else None,
+                "buyRatio": (round(aux["buy_ratio"] * 100)
+                             if aux["buy_ratio"] is not None else None),
+                "vol60": aux["vol60"],
+                "peakMinuteVol": m.peak_minute_vol,
+                "secsSinceHigh": int(aux["secs_since_high"]),
+            },
+            "peer": {
+                "symbol": p.symbol, "price": p.price, "high": p.high,
+                "changePct": (round((p.price / p.open_price - 1) * 100, 2)
+                              if p.price and p.open_price else None),
+            },
+            "futures": ({
+                "price": f.price, "high": f.high,
+                "drawdownPct": (round(aux["fut_dd"], 2)
+                                if aux["fut_dd"] is not None else None),
+            } if self.futures_available else None),
+            "signals": sig_items,
+            "mirrorSignals": self.mirror_signals(),
+            "narration": self.narration[-80:],
+            "chart": m.chart,
+            "scenarioPath": scenario_path,
+            "markers": {
+                "peak1": self.peak1_actual, "dip": self.dip_actual,
+                "peak2": self.peak2_actual,
+            },
+            "scenario": scenario_summary(self.scenario),
+        }
+
+    def apply_scenario(self, scn):
+        """朝のシナリオを取り込んで設定へ反映する。"""
+        self.scenario = scn
+        z = scn.get("zones", {})
+        tw = scn.get("time_windows", {})
+        def zone(name):
+            v = z.get(name)
+            return v if isinstance(v, (list, tuple)) and len(v) == 2 else None
+        p1, dip, p2 = zone("peak1"), zone("dip"), zone("peak2")
+        updates = {
+            "symbol": scn.get("symbol"),
+            "peerSymbol": scn.get("peer_symbol"),
+            "openZone": z.get("open"),
+            "peak1Low": p1[0] if p1 else None,
+            "peak1High": p1[1] if p1 else None,
+            "dipLow": dip[0] if dip else None,
+            "dipHigh": dip[1] if dip else None,
+            "peak2Low": p2[0] if p2 else None,
+            "peak2High": p2[1] if p2 else None,
+            "stopLine": z.get("stop"),
+            "peak1ByMin": tw.get("peak1_by_min"),
+            "peak2ByMin": tw.get("peak2_by_min"),
+            "endMin": tw.get("end_min"),
+            "shares": scn.get("shares_guide"),
+            "lossLimit": scn.get("loss_limit"),
+        }
+        for k, v in updates.items():
+            if v is not None and k in self.config:
+                self.config[k] = v
+        self.reset_session()
+        mat = scn.get("material", {})
+        if scn.get("judgement") == "見送る日":
+            self.set_state("見送り", "本日は材料なし。トレードを控える日。")
+            self.narrate(
+                f"本日のシナリオを取り込んだ：見送る日"
+                f"（材料スコア{mat.get('score', '-')}）。"
+                f"{mat.get('summary_ja', '')}")
+        else:
+            self.narrate(
+                f"本日のシナリオを取り込んだ：{scn.get('judgement', '')} "
+                f"{scn.get('pattern_label', '')} "
+                f"{self.config['symbol']} "
+                f"①{self.config['peak1Low']}–{self.config['peak1High']}円 "
+                f"②{self.config['dipLow']}–{self.config['dipHigh']}円 "
+                f"③{self.config['peak2Low']}–{self.config['peak2High']}円 "
+                f"損切り{self.config['stopLine']}円超え"
+                f"（材料スコア{mat.get('score', '-')}）。")
+            if scn.get("invalidation_ja"):
+                self.narrate(f"無効化条件：{scn['invalidation_ja']}")
+
+    def write_record(self):
+        """答え合わせ記録を records/YYYY-MM-DD.json に保存する。"""
+        if self.record_written:
+            return None
+        m = self.main
+        def iso(t):
+            return t.isoformat() if t else None
+        def lag(confirm, actual):
+            if confirm and actual:
+                return round((confirm - actual).total_seconds())
+            return None
+        record = {
+            "date": self.clock.now().strftime("%Y-%m-%d"),
+            "sim": self.sim,
+            "scenario": self.scenario,
+            "final_state": self.state,
+            "session": {
+                "symbol": m.symbol, "open": m.open_price,
+                "high": m.high, "high_time": iso(m.high_time),
+                "low": m.low, "low_time": iso(m.low_time),
+                "vwap": round(m.vwap, 1) if m.vwap else None,
+            },
+            "actuals": {
+                "peak1": self.peak1_actual,
+                "peak1_time": iso(self.peak1_time),
+                "dip": self.dip_actual, "dip_time": iso(self.dip_time),
+                "peak2": self.peak2_actual,
+                "peak2_time": iso(self.peak2_time),
+            },
+            "judgement_lag_sec": {
+                "peak1": lag(self.confirm1_time, self.peak1_time),
+                "dip": lag(self.confirm2_time, self.dip_time),
+                "peak2": lag(self.confirm3_time, self.peak2_time),
+            },
+            "max_signal_lit": self.max_signal_lit,
+            "transitions": self.transitions,
+            "narration": self.narration,
+        }
+        try:
+            os.makedirs(RECORDS_DIR, exist_ok=True)
+            path = os.path.join(
+                RECORDS_DIR,
+                self.clock.now().strftime("%Y-%m-%d") + ".json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(record, fh, ensure_ascii=False, indent=2)
+            self.record_written = True
+            return path
+        except OSError as e:
+            print(f"記録の保存に失敗: {e}")
+            return None
+
+    def apply_config(self, new_cfg):
+        for k, v in new_cfg.items():
+            if k in self.config and v is not None:
+                self.config[k] = v
+        self.reset_session()
+        self.narration = []
+        self.narrate("設定を更新し、セッションをリセットした。")
+
+
+def scenario_summary(scn):
+    if not scn:
+        return None
+    mat = scn.get("material", {})
+    return {
+        "date": scn.get("date"),
+        "judgement": scn.get("judgement"),
+        "pattern": scn.get("pattern"),
+        "patternLabel": scn.get("pattern_label"),
+        "symbolName": scn.get("symbol_name"),
+        "material": {
+            "soxPct": mat.get("sox_pct"),
+            "nasdaqPct": mat.get("nasdaq_pct"),
+            "cmeGapPct": mat.get("cme_gap_pct"),
+            "score": mat.get("score"),
+            "summaryJa": mat.get("summary_ja"),
+            "expectedRangeYen": mat.get("expected_range_yen"),
+        },
+        "sharesGuide": scn.get("shares_guide"),
+        "invalidationJa": scn.get("invalidation_ja"),
+        "narrationNotesJa": scn.get("narration_notes_ja"),
+    }
+
+
+def fetch_scenario():
+    """scenario.json を取得する。失敗したら None（落とさない）。"""
+    url = SCENARIO_URL
+    try:
+        if url.startswith("file://"):
+            with open(url[7:], encoding="utf-8") as fh:
+                return json.load(fh)
+        sep = "&" if "?" in url else "?"
+        req = urllib.request.Request(
+            f"{url}{sep}t={int(time.time())}",
+            headers={"Cache-Control": "no-cache",
+                     "User-Agent": "daytrade-monitor"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception as e:
+        print(f"シナリオ取得失敗: {e}")
+        return None
+
+
+async def scenario_task(monitor):
+    """起動時＋08:00–09:05の間60秒ごとに当日のシナリオを取り込む。"""
+    warned = False
+    while True:
+        now = monitor.clock.now()
+        in_window = (datetime.time(8, 0) <= now.time()
+                     <= datetime.time(9, 5))
+        if monitor.sim or in_window or monitor.scenario is None:
+            scn = await asyncio.to_thread(fetch_scenario)
+            if scn:
+                today = now.strftime("%Y-%m-%d")
+                key = json.dumps(scn, sort_keys=True, ensure_ascii=False)
+                if scn.get("date") == today or monitor.sim:
+                    if key != monitor.scenario_key:
+                        monitor.scenario_key = key
+                        monitor.apply_scenario(scn)
+                        if monitor.sim:
+                            monitor.clock.start_sim()
+                    warned = False
+                elif not warned:
+                    warned = True
+                    monitor.narrate(
+                        f"配信シナリオは{scn.get('date')}分で本日分ではない。"
+                        "朝の判定の到着を待つ。")
+            elif not warned and not monitor.sim:
+                warned = True
+                monitor.narrate(
+                    "シナリオを取得できない。接続を確認しつつ再試行する。")
+        if monitor.sim and monitor.scenario is not None:
+            return
+        await asyncio.sleep(60)
+
+
+def self_update():
+    """.git があれば git pull --ff-only で自己更新する（最大10秒）。"""
+    if not os.path.isdir(os.path.join(BASE_DIR, ".git")):
+        return
+    try:
+        r = subprocess.run(
+            ["git", "-C", BASE_DIR, "pull", "--ff-only"],
+            capture_output=True, text=True, timeout=10)
+        print("自己更新:", (r.stdout or r.stderr).strip()[:200])
+    except Exception as e:
+        print(f"自己更新をスキップ: {e}")
+
+
+SIM_PATH = [
+    (0, 1450), (2, 1462), (5, 1472), (7, 1475), (9, 1468), (12, 1458),
+    (16, 1449), (20, 1445), (24, 1452), (30, 1460), (40, 1466),
+    (50, 1470), (55, 1470), (60, 1462), (75, 1452), (90, 1446),
+]
+
+
+def interp(path, x):
+    if x <= path[0][0]:
+        return path[0][1]
+    for (x0, y0), (x1, y1) in zip(path, path[1:]):
+        if x0 <= x <= x1:
+            return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+    return path[-1][1]
+
+
+async def sim_task(monitor):
+    rng = random.Random(5802)
+    monitor.clock.start_sim()
+    monitor.narrate(
+        "シミュレーション開始。寄り付き想定1450円、鏡像シナリオを再生する。")
+    peer_base, fut_base = 2350.0, 58640.0
+    while True:
+        minutes = monitor.clock.minutes_since_open()
+        if minutes > 95:
+            await asyncio.sleep(1.0)
+            continue
+        base = interp(SIM_PATH, minutes)
+        slope = interp(SIM_PATH, minutes + 1) - base
+        if minutes < 10:
+            vol_factor = 1.6
+        elif 16 < minutes < 26:
+            vol_factor = 0.55
+        else:
+            vol_factor = 1.0
+        for _ in range(rng.randint(1, 4)):
+            noise = rng.gauss(0, 1.1)
+            price = round((base + noise) * 2) / 2
+            if slope > 0.3:
+                buy_prob = 0.68
+            elif slope < -0.3:
+                buy_prob = 0.32
+            else:
+                buy_prob = 0.5
+            is_buy = rng.random() < buy_prob
+            monitor.main.on_quote(price - 0.5, price + 0.5)
+            trade_price = price + 0.5 if is_buy else price - 0.5
+            size = int(rng.lognormvariate(6.2, 0.7) * vol_factor)
+            monitor.on_main_trade(trade_price, size)
+        rel = (base - 1450) / 1450
+        peer_price = round(peer_base * (1 + rel * 1.15) + rng.gauss(0, 2))
+        monitor.peer.on_quote(peer_price - 1, peer_price + 1)
+        monitor.peer.on_trade(monitor.clock.now(), minutes, peer_price,
+                              rng.randint(100, 900))
+        fut_price = round(
+            (fut_base * (1 + rel * 0.45) + rng.gauss(0, 12)) / 5) * 5
+        monitor.futures_available = True
+        monitor.futures.on_quote(fut_price - 5, fut_price + 5)
+        monitor.futures.on_trade(monitor.clock.now(), minutes, fut_price,
+                                 rng.randint(1, 20))
+        await asyncio.sleep(0.1)
+
+
+async def ib_task(monitor):
+    """IB Gateway へ読み取り専用で接続し、気配・約定を流し込む。発注はしない。"""
+    try:
+        import asyncio as _asyncio
+        try:
+            _asyncio.get_event_loop()
+        except RuntimeError:
+            _asyncio.set_event_loop(_asyncio.new_event_loop())
+        try:
+            from ib_async import IB, Stock, Future
+        except ImportError:
+            from ib_insync import IB, Stock, Future
+    except ImportError:
+        monitor.badge = "ib_async未導入"
+        monitor.narrate(
+            "ib_async が入っていない。"
+            "pip install -r requirements.txt を実行してほしい。")
+        return
+    ports = [4001, 7497, 4002, 7496]
+    while True:
+        ib = IB()
+        connected = False
+        for port in ports:
+            try:
+                await ib.connectAsync("127.0.0.1", port,
+                                      clientId=78, timeout=5, readonly=True)
+                connected = True
+                monitor.narrate(
+                    f"IB Gateway に接続した（ポート{port}、読み取り専用）。")
+                break
+            except Exception:
+                try:
+                    ib.disconnect()
+                except Exception:
+                    pass
+        if not connected:
+            monitor.badge = "接続なし"
+            monitor.narrate("IB Gateway に接続できない。30秒後に再試行する。")
+            await asyncio.sleep(30)
+            continue
+        try:
+            ib.reqMarketDataType(1)
+            cfg = monitor.config
+            contracts = {}
+            for key, sym in (("main", cfg["symbol"]),
+                             ("peer", cfg["peerSymbol"])):
+                c = Stock(sym, "TSEJ", "JPY")
+                await ib.qualifyContractsAsync(c)
+                contracts[key] = c
+            try:
+                details = []
+                for _sym, _ex in (("N225", "OSE.JPN"),
+                                  ("N225M", "OSE.JPN"),
+                                  ("N225", "OSE"), ("N225M", "OSE")):
+                    details = await ib.reqContractDetailsAsync(
+                        Future(symbol=_sym, exchange=_ex, currency="JPY"))
+                    if details:
+                        break
+                today = datetime.date.today().strftime("%Y%m%d")
+                cands = [
+                    d.contract for d in details
+                    if getattr(d.contract,
+                               "lastTradeDateOrContractMonth", "") >= today]
+                cands.sort(key=lambda c: c.lastTradeDateOrContractMonth)
+                if cands:
+                    contracts["futures"] = cands[0]
+                    monitor.futures_available = True
+                    name = (cands[0].localSymbol
+                            or cands[0].lastTradeDateOrContractMonth)
+                    monitor.narrate(f"日経225先物 {name} を購読する。")
+            except Exception as e:
+                monitor.narrate(
+                    f"日経225先物の解決に失敗（{e}）。先物なしで続行する。")
+            states = {"main": monitor.main, "peer": monitor.peer,
+                      "futures": monitor.futures}
+            seen = {}
+
+            def make_handlers(key):
+                st = states[key]
+
+                def on_update(ticker):
+                    if (ticker.bid and ticker.bid > 0) or \
+                            (ticker.ask and ticker.ask > 0):
+                        st.on_quote(ticker.bid, ticker.ask)
+                    ticks = ticker.tickByTicks
+                    idx = seen.get(id(ticker), 0)
+                    for tick in ticks[idx:]:
+                        price = getattr(tick, "price", None)
+                        size = getattr(tick, "size", 0)
+                        if price:
+                            if key == "main":
+                                monitor.on_main_trade(price, size)
+                            else:
+                                st.on_trade(
+                                    monitor.clock.now(),
+                                    monitor.clock.minutes_since_open(),
+                                    price, size)
+                    seen[id(ticker)] = len(ticks)
+
+                return on_update
+
+            tickers = []
+            for key, contract in contracts.items():
+                md_ticker = ib.reqMktData(contract, "", False, False)
+                tickers.append(md_ticker)
+                for tick_type in ("AllLast", "BidAsk"):
+                    t = ib.reqTickByTickData(contract, tick_type, 0, False)
+                    t.updateEvent += make_handlers(key)
+                    tickers.append(t)
+            await asyncio.sleep(3)
+            md_types = [t.marketDataType for t in tickers
+                        if t.marketDataType]
+            if md_types and max(md_types) >= 3:
+                monitor.badge = "遅延データ"
+                monitor.narrate(
+                    "遅延データを受信している。判定の鮮度に注意。"
+                    "購読状況を確認してほしい。")
+            elif md_types:
+                monitor.badge = "リアルタイム"
+            else:
+                monitor.badge = "接続中（データ待ち）"
+            while ib.isConnected():
+                await asyncio.sleep(5)
+            monitor.badge = "接続なし"
+            monitor.narrate("IB Gateway との接続が切れた。再接続を試みる。")
+        except Exception as e:
+            monitor.badge = "接続なし"
+            monitor.narrate(f"IB接続でエラー（{e}）。30秒後に再試行する。")
+            try:
+                ib.disconnect()
+            except Exception:
+                pass
+            await asyncio.sleep(30)
+
+
+CLIENTS = set()
+MONITOR = None
+
+
+async def ws_handler(websocket):
+    CLIENTS.add(websocket)
+    try:
+        async for message in websocket:
+            try:
+                data = json.loads(message)
+            except (ValueError, TypeError):
+                continue
+            if data.get("type") == "config" and MONITOR is not None:
+                MONITOR.apply_config(data.get("config", {}))
+                if MONITOR.sim:
+                    MONITOR.clock.start_sim()
+                    MONITOR.narrate("シミュレーションを最初から再生する。")
+    except Exception:
+        pass
+    finally:
+        CLIENTS.discard(websocket)
+
+
+async def broadcast_task(monitor):
+    while True:
+        if not monitor.sim:
+            t = monitor.clock.now().time()
+            if t >= datetime.time(15, 35) and not monitor.record_written:
+                path = monitor.write_record()
+                if path:
+                    monitor.narrate(f"答え合わせ記録を保存した：{path}")
+            if AUTO_MODE and t >= datetime.time(15, 40):
+                monitor.write_record()
+                print("15:40 自動終了")
+                os._exit(0)
+        payload = json.dumps(monitor.payload(), ensure_ascii=False)
+        dead = []
+        for ws in list(CLIENTS):
+            try:
+                await ws.send(payload)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            CLIENTS.discard(ws)
+        await asyncio.sleep(0.5)
+
+
+def start_http_server():
+    class Handler(SimpleHTTPRequestHandler):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, directory=STATIC_DIR, **kwargs)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", HTTP_PORT), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server
+
+
+async def main_async(args):
+    global MONITOR
+    if AUTO_MODE and not args.sim:
+        now = datetime.datetime.now(JST)
+        if now.weekday() >= 5:
+            print("週末のため起動しない。")
+            return
+        if now.time() >= datetime.time(15, 40):
+            print("15:40を過ぎているため起動しない。")
+            return
+    await asyncio.to_thread(self_update)
+    MONITOR = Monitor(sim=args.sim, speed=args.speed)
+    start_http_server()
+    print(f"表示: http://127.0.0.1:{HTTP_PORT}  (WebSocket: {WS_PORT})")
+    print("シミュレーション" if args.sim
+          else "IB Gateway ライブ接続（読み取り専用）")
+    tasks = [asyncio.create_task(broadcast_task(MONITOR)),
+             asyncio.create_task(scenario_task(MONITOR))]
+    if args.sim:
+        tasks.append(asyncio.create_task(sim_task(MONITOR)))
+    else:
+        tasks.append(asyncio.create_task(ib_task(MONITOR)))
+    async with ws_serve(ws_handler, "127.0.0.1", WS_PORT):
+        await asyncio.gather(*tasks)
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="デイトレ実況モニター（読み取り専用）")
+    parser.add_argument("--sim", action="store_true",
+                        help="シミュレーション再生（市場が閉まっていてもUI確認できる）")
+    parser.add_argument("--speed", type=float, default=60.0,
+                        help="シミュレーション速度（既定60倍）")
+    args = parser.parse_args()
+
+    def _shutdown(signum, frame):
+        if MONITOR is not None:
+            MONITOR.write_record()
+        print("\n終了しました。", flush=True)
+        os._exit(0)
+
+    signal.signal(signal.SIGTERM, _shutdown)
+    signal.signal(signal.SIGINT, _shutdown)
+    try:
+        asyncio.run(main_async(args))
+    except KeyboardInterrupt:
+        if MONITOR is not None:
+            MONITOR.write_record()
+        print("\n終了しました。", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>デイトレ実況モニター</title>
+<style>
+  :root{
+    --bg:#0b1118; --surface:#131c26; --surface2:#1a2634; --border:#2a3a4c;
+    --text:#e8f0f8; --muted:#8fa5ba; --accent:#ffb02e; --good:#3ddc84;
+    --bad:#ff5252; --info:#4db2ff;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg);color:var(--text);
+       font-family:"Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;padding:14px;}
+  .banner{display:flex;justify-content:space-between;align-items:center;gap:16px;
+    background:var(--surface);border:3px solid var(--border);border-radius:14px;
+    padding:14px 20px;margin-bottom:12px;transition:border-color .3s;}
+  .banner.warn{border-color:var(--accent);}
+  .banner.go{border-color:var(--good);}
+  .banner.stop{border-color:var(--bad);}
+  #state{font-size:44px;font-weight:800;line-height:1.1;letter-spacing:.02em;}
+  .sub{color:var(--muted);font-size:14px;margin-top:4px;}
+  .clockbox{text-align:right;}
+  #clock{font-size:34px;font-weight:700;font-variant-numeric:tabular-nums;}
+  #priceLine{font-size:16px;color:var(--muted);}
+  #priceLine b{color:var(--text);font-size:20px;}
+  .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;
+    border:1px solid var(--border);color:var(--muted);vertical-align:middle;}
+  .badge.live{color:var(--good);border-color:var(--good);}
+  .badge.delayed{color:var(--accent);border-color:var(--accent);}
+  .badge.off{color:var(--bad);border-color:var(--bad);}
+  .row{display:flex;gap:12px;flex-wrap:wrap;}
+  .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px;}
+  .chartCard{flex:2 1 520px;}
+  .sideCard{flex:1 1 300px;}
+  .cardTitle{font-size:13px;color:var(--muted);margin-bottom:6px;}
+  canvas{width:100%;height:auto;display:block;}
+  .sig{font-size:16px;line-height:2.0;}
+  .sig .lit{color:var(--accent);font-weight:700;}
+  .sig .unlit{color:var(--muted);}
+  .sig .val{float:right;font-variant-numeric:tabular-nums;}
+  .meter{display:flex;height:18px;border-radius:9px;overflow:hidden;border:1px solid var(--border);margin:6px 0 2px;}
+  .meterBuy{background:var(--good);}
+  .meterSell{background:var(--bad);}
+  .meterLabels{display:flex;justify-content:space-between;font-size:12px;color:var(--muted);}
+  .strip{display:flex;gap:12px;margin-top:12px;flex-wrap:wrap;}
+  .strip .card{flex:1 1 200px;font-size:15px;}
+  .strip b{font-size:19px;}
+  .strip .note{color:var(--muted);font-size:13px;}
+  #pnlCard.danger{border-color:var(--bad);background:#2a1418;}
+  #pnlInput{width:110px;background:var(--surface2);color:var(--text);
+    border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:15px;}
+  #log{background:var(--surface);border:1px solid var(--border);border-radius:12px;
+    padding:12px 16px;margin-top:12px;height:190px;overflow-y:auto;
+    font-size:15px;line-height:1.85;}
+  #log .t{color:var(--muted);font-variant-numeric:tabular-nums;}
+  details{margin-top:12px;background:var(--surface);border:1px solid var(--border);
+    border-radius:12px;padding:10px 16px;}
+  summary{cursor:pointer;font-size:15px;color:var(--muted);}
+  .formGrid{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));
+    gap:10px;margin-top:12px;}
+  .formGrid label{font-size:12px;color:var(--muted);display:block;}
+  .formGrid input{width:100%;margin-top:3px;background:var(--surface2);color:var(--text);
+    border:1px solid var(--border);border-radius:6px;padding:6px 8px;font-size:15px;}
+  button{background:var(--accent);color:#1a1200;border:0;border-radius:8px;
+    padding:9px 18px;font-size:15px;font-weight:700;cursor:pointer;margin-top:12px;}
+  .toggles{margin-top:10px;font-size:14px;color:var(--muted);}
+  #scenarioBar{background:var(--surface);border:1px solid var(--border);
+    border-radius:12px;padding:10px 16px;margin-bottom:12px;font-size:15px;
+    line-height:1.7;display:none;}
+  #scenarioBar .pattern{font-size:19px;font-weight:800;color:var(--accent);}
+  #scenarioBar .score{font-weight:800;}
+  #scenarioBar .summary{color:var(--muted);font-size:14px;}
+  #skipOverlay{position:fixed;inset:0;background:rgba(11,17,24,.94);
+    display:none;flex-direction:column;align-items:center;justify-content:center;
+    text-align:center;padding:32px;z-index:10;}
+  #skipOverlay .big{font-size:64px;font-weight:800;letter-spacing:.06em;}
+  #skipOverlay .why{color:var(--muted);font-size:18px;max-width:720px;
+    line-height:1.9;margin-top:14px;}
+</style>
+</head>
+<body>
+
+<div class="banner" id="banner">
+  <div>
+    <div id="state">接続中…</div>
+    <div class="sub"><span id="symbolLine">5802 住友電工</span>
+      <span class="badge" id="badge">-</span></div>
+  </div>
+  <div class="clockbox">
+    <div id="clock">--:--:--</div>
+    <div id="priceLine">現在値 <b>-</b></div>
+  </div>
+</div>
+
+<div id="scenarioBar"></div>
+
+<div id="skipOverlay">
+  <div class="big">本日は見送り</div>
+  <div class="why" id="skipWhy">材料がありません。山が立たない日は、入らないことが判定です。</div>
+</div>
+
+<div class="row">
+  <div class="card chartCard">
+    <div class="cardTitle">実線＝現在値 ／ 破線＝シナリオ経路 ／ 細線＝VWAP</div>
+    <canvas id="chart" width="920" height="400"></canvas>
+  </div>
+  <div class="card sideCard">
+    <div class="cardTitle" id="sigTitle">転換シグナル</div>
+    <div class="sig" id="signals"></div>
+    <div class="cardTitle" style="margin-top:10px;">約定方向（直近1分）</div>
+    <div class="meter"><div class="meterBuy" id="meterBuy" style="width:50%"></div>
+      <div class="meterSell" id="meterSell" style="width:50%"></div></div>
+    <div class="meterLabels"><span id="buyLabel">買い成行 -%</span>
+      <span id="sellLabel">売り成行 -%</span></div>
+  </div>
+</div>
+
+<div class="strip">
+  <div class="card" id="peerCard">同業 <b>-</b> <span class="note"></span></div>
+  <div class="card" id="futCard">日経先物 <b>-</b> <span class="note"></span></div>
+  <div class="card" id="pnlCard">本日の損益
+    <input id="pnlInput" type="number" value="0" step="1000"> 円
+    <span class="note" id="pnlNote"></span></div>
+</div>
+
+<div id="log"></div>
+
+<details>
+  <summary>設定（シナリオ・銘柄・損失上限）</summary>
+  <div class="formGrid" id="formGrid"></div>
+  <button id="applyBtn">設定を適用してリセット</button>
+  <div class="toggles">
+    <label><input type="checkbox" id="beepToggle"> 状態遷移で音を鳴らす</label>
+  </div>
+</details>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+let lastState = null, lastConfig = null, audioCtx = null;
+
+const FIELDS = [
+  ["symbol","メイン銘柄コード","text"],["peerSymbol","同業銘柄コード","text"],
+  ["openZone","寄り付き想定(円)","number"],
+  ["peak1Low","①ゾーン下限","number"],["peak1High","①ゾーン上限","number"],
+  ["peak1ByMin","①到達想定(分)","number"],
+  ["dipLow","押し目ゾーン下限","number"],["dipHigh","押し目ゾーン上限","number"],
+  ["peak2Low","③ゾーン下限","number"],["peak2High","③ゾーン上限","number"],
+  ["peak2ByMin","③到達想定(分)","number"],
+  ["stopLine","損切りライン","number"],["shares","株数","number"],
+  ["lossLimit","損失上限(円)","number"],["endMin","終了(寄り付き後分)","number"],
+];
+const formGrid = $("formGrid");
+for (const [key,label,type] of FIELDS){
+  const div = document.createElement("div");
+  div.innerHTML = `<label>${label}<input id="cfg_${key}" type="${type}"></label>`;
+  formGrid.appendChild(div);
+}
+$("applyBtn").onclick = () => {
+  const cfg = {};
+  for (const [key,,type] of FIELDS){
+    const v = $("cfg_"+key).value;
+    cfg[key] = type === "number" ? Number(v) : v;
+  }
+  ws.send(JSON.stringify({type:"config", config:cfg}));
+};
+
+function beep(){
+  if (!$("beepToggle").checked) return;
+  try{
+    audioCtx = audioCtx || new (window.AudioContext||window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.frequency.value = 880; g.gain.value = 0.08;
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + 0.18);
+  }catch(e){}
+}
+
+function fmtPct(v){ return v==null ? "-" : (v>=0?"+":"") + v.toFixed(2) + "%"; }
+
+function renderScenario(d){
+  const scn = d.scenario, bar = $("scenarioBar");
+  if (!scn){ bar.style.display = "none"; $("skipOverlay").style.display = "none"; return; }
+  const m = scn.material || {};
+  bar.style.display = "block";
+  bar.innerHTML =
+    `<span class="pattern">${scn.patternLabel || scn.judgement || ""}</span>` +
+    `　材料スコア <span class="score">${m.score ?? "-"}/10</span>` +
+    `　SOX ${fmtPct(m.soxPct)} ／ Nasdaq ${fmtPct(m.nasdaqPct)}` +
+    ` ／ CMEギャップ ${fmtPct(m.cmeGapPct)}` +
+    (m.expectedRangeYen ? `　想定値幅 ${m.expectedRangeYen}円` : "") +
+    (scn.sharesGuide ? `　株数目安 ${scn.sharesGuide}株` : "") +
+    (m.summaryJa ? `<div class="summary">${m.summaryJa}</div>` : "") +
+    (scn.invalidationJa ? `<div class="summary">無効化：${scn.invalidationJa}</div>` : "");
+  const skip = scn.judgement === "見送る日";
+  $("skipOverlay").style.display = skip ? "flex" : "none";
+  if (skip && m.summaryJa) $("skipWhy").textContent = m.summaryJa;
+}
+
+function bannerClass(state){
+  if (state.includes("崩れ")) return "banner stop";
+  if (state.includes("確認")) return "banner go";
+  if (state.includes("接近")) return "banner warn";
+  return "banner";
+}
+
+function drawChart(d){
+  const cv = $("chart"), ctx = cv.getContext("2d");
+  const W = cv.width, H = cv.height, padL = 64, padR = 16, padT = 18, padB = 34;
+  ctx.clearRect(0,0,W,H);
+  const cfg = d.config;
+  const xMax = Math.max(cfg.endMin, d.minutesSinceOpen + 5, 60);
+  let prices = d.chart.map(p=>p[1]).concat(d.scenarioPath.map(p=>p[1]));
+  if (!prices.length) prices = [cfg.dipLow, cfg.peak1High];
+  let lo = Math.min(...prices, cfg.dipLow) - 8;
+  let hi = Math.max(...prices, cfg.peak1High) + 8;
+  const X = m => padL + (m / xMax) * (W - padL - padR);
+  const Y = p => padT + (hi - p) / (hi - lo) * (H - padT - padB);
+  ctx.strokeStyle = "#2a3a4c"; ctx.fillStyle = "#8fa5ba";
+  ctx.font = "13px sans-serif"; ctx.lineWidth = 1;
+  for (let i=0;i<=4;i++){
+    const p = lo + (hi-lo)*i/4, y = Y(p);
+    ctx.beginPath(); ctx.moveTo(padL,y); ctx.lineTo(W-padR,y); ctx.stroke();
+    ctx.textAlign = "right"; ctx.fillText(Math.round(p).toLocaleString(), padL-8, y+4);
+  }
+  ctx.textAlign = "center";
+  for (let m=0;m<=xMax;m+=15){
+    const hh = 9 + Math.floor(m/60), mm = String(m%60).padStart(2,"0");
+    ctx.fillText(`${hh}:${mm}`, X(m), H-10);
+  }
+  // scenario path (dashed)
+  ctx.strokeStyle = "#8fa5ba"; ctx.setLineDash([6,5]); ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  d.scenarioPath.forEach(([m,p],i)=> i?ctx.lineTo(X(m),Y(p)):ctx.moveTo(X(m),Y(p)));
+  ctx.stroke(); ctx.setLineDash([]);
+  // VWAP
+  ctx.strokeStyle = "rgba(77,178,255,.55)"; ctx.lineWidth = 1.2;
+  ctx.beginPath(); let started=false;
+  for (const [m,,v] of d.chart){ if(v==null) continue;
+    started?ctx.lineTo(X(m),Y(v)):ctx.moveTo(X(m),Y(v)); started=true; }
+  ctx.stroke();
+  // price
+  ctx.strokeStyle = "#ffb02e"; ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  d.chart.forEach(([m,p],i)=> i?ctx.lineTo(X(m),Y(p)):ctx.moveTo(X(m),Y(p)));
+  ctx.stroke();
+  // markers
+  ctx.fillStyle = "#e8f0f8"; ctx.font = "bold 14px sans-serif"; ctx.textAlign="left";
+  const marks = [["①",d.markers.peak1],["②",d.markers.dip],["③",d.markers.peak2]];
+  for (const [label,val] of marks){
+    if (val==null) continue;
+    const y = Y(val);
+    ctx.strokeStyle = "rgba(232,240,248,.35)"; ctx.lineWidth=1;
+    ctx.beginPath(); ctx.moveTo(padL,y); ctx.lineTo(W-padR,y); ctx.stroke();
+    ctx.fillText(`${label} ${Math.round(val).toLocaleString()}円`, padL+6, y-6);
+  }
+}
+
+function render(d){
+  $("state").textContent = d.state;
+  $("banner").className = bannerClass(d.state);
+  if (d.state !== lastState){ if (lastState !== null) beep(); lastState = d.state; }
+  $("clock").textContent = d.clock;
+  const m = d.main;
+  $("symbolLine").textContent =
+    `${m.symbol} ／ 寄り付き +${Math.max(0,Math.floor(d.minutesSinceOpen))}分`;
+  const badge = $("badge");
+  badge.textContent = d.badge;
+  badge.className = "badge " + (d.badge.includes("リアル") ? "live"
+    : d.badge.includes("遅延") ? "delayed"
+    : d.badge.includes("シミュ") ? "" : "off");
+  const fromHigh = (m.price!=null && m.high!=null)
+    ? `（高値${Math.round(m.high).toLocaleString()}円から ${Math.round(m.price-m.high)}円）` : "";
+  $("priceLine").innerHTML =
+    `現在値 <b>${m.price!=null?Math.round(m.price).toLocaleString():"-"}円</b> ${fromHigh}`;
+
+  const inDip = d.state.startsWith("②");
+  const items = inDip ? d.mirrorSignals : d.signals;
+  const lit = items.filter(s=>s.lit).length;
+  $("sigTitle").textContent =
+    `${inDip?"売り尽くしシグナル":"転換シグナル"}（${lit}/${items.length} 点灯）`;
+  $("signals").innerHTML = items.map(s =>
+    `<div class="${s.lit?"lit":"unlit"}">${s.lit?"●":"○"} ${s.label}` +
+    `<span class="val">${s.value}</span></div>`).join("");
+
+  const br = m.buyRatio;
+  $("meterBuy").style.width = (br==null?50:br) + "%";
+  $("meterSell").style.width = (br==null?50:100-br) + "%";
+  $("buyLabel").textContent = `買い成行 ${br==null?"-":br}%`;
+  $("sellLabel").textContent = `売り成行 ${br==null?"-":100-br}%`;
+
+  const p = d.peer;
+  $("peerCard").innerHTML =
+    `同業 ${p.symbol} <b>${p.price!=null?Math.round(p.price).toLocaleString():"-"}円</b> ` +
+    `<span class="note">${p.changePct!=null?(p.changePct>=0?"+":"")+p.changePct+"%":""}` +
+    `${p.high!=null&&p.price!=null&&p.price>=p.high?" ／ 高値更新中":""}</span>`;
+  const f = d.futures;
+  $("futCard").innerHTML = f
+    ? `日経先物 <b>${Math.round(f.price).toLocaleString()}円</b> ` +
+      `<span class="note">高値から −${f.drawdownPct??"-"}%</span>`
+    : `日経先物 <b>-</b> <span class="note">取得できていません</span>`;
+
+  const pnl = Number($("pnlInput").value || 0);
+  const limit = d.config.lossLimit;
+  $("pnlNote").textContent = `損失上限 ${limit.toLocaleString()}円`;
+  $("pnlCard").className = "card" + (pnl <= limit*0.7 ? " danger" : "");
+
+  const log = $("log");
+  const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
+  log.innerHTML = d.narration.map(line => {
+    const i = line.indexOf("　");
+    return i>0 ? `<div><span class="t">${line.slice(0,i)}</span>${line.slice(i)}</div>`
+               : `<div>${line}</div>`;
+  }).join("");
+  if (nearBottom) log.scrollTop = log.scrollHeight;
+
+  if (JSON.stringify(d.config) !== JSON.stringify(lastConfig)){
+    lastConfig = d.config;
+    for (const [key] of FIELDS){
+      const el = $("cfg_"+key);
+      if (document.activeElement !== el) el.value = d.config[key];
+    }
+  }
+  renderScenario(d);
+  drawChart(d);
+}
+
+let ws;
+function connect(){
+  ws = new WebSocket(`ws://${location.hostname}:18766`);
+  ws.onmessage = ev => { try{ render(JSON.parse(ev.data)); }catch(e){} };
+  ws.onclose = () => { $("state").textContent = "サーバー未接続";
+                       setTimeout(connect, 2000); };
+}
+connect();
+</script>
+</body>
+</html>
