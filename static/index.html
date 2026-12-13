@@ -105,6 +105,19 @@
   #compositeStrip.valley.complete .verdict{color:var(--good);}
   #compositeStrip.valley .cond.lit{background:var(--good);
     border-color:var(--good);color:#04150c;}
+  #announcerBar{display:flex;align-items:center;gap:16px;
+    background:#101820;border:2px solid var(--border);border-radius:14px;
+    padding:14px 20px;margin-bottom:12px;min-height:84px;}
+  #announcerBar .mic{font-size:34px;}
+  #announcerText{font-size:30px;font-weight:800;line-height:1.45;flex:1;}
+  #announcerText .at{color:var(--muted);font-size:16px;font-weight:600;
+    margin-right:12px;font-variant-numeric:tabular-nums;}
+  #ttsBtn{background:var(--surface2);color:var(--muted);
+    border:2px solid var(--border);border-radius:999px;padding:8px 18px;
+    font-size:15px;font-weight:700;cursor:pointer;margin:0;white-space:nowrap;}
+  #ttsBtn.on{color:#1a1200;background:var(--accent);border-color:var(--accent);}
+  #log .announcer{border-left:4px solid var(--accent);padding-left:10px;
+    margin:2px 0;font-weight:700;}
 </style>
 </head>
 <body>
@@ -128,6 +141,12 @@
   <span class="verdict" id="compositeVerdict">複合サイン未成立 ― まだ入らない</span>
 </div>
 
+<div id="announcerBar">
+  <span class="mic">🎙</span>
+  <div id="announcerText"><span class="at">--:--:--</span>実況待機中…</div>
+  <button id="ttsBtn" type="button">🔇 音声OFF</button>
+</div>
+
 <div id="scenarioBar"></div>
 
 <div id="mountainBadge"></div>
@@ -139,7 +158,7 @@
 
 <div class="row">
   <div class="card chartCard">
-    <div class="cardTitle">実線＝現在値 ／ 破線＝シナリオ経路 ／ 細線＝VWAP</div>
+    <div class="cardTitle">1分足 ／ 破線＝シナリオ経路 ／ 細線＝VWAP ／ 帯＝①②③ゾーン</div>
     <canvas id="chart" width="920" height="400"></canvas>
   </div>
   <div class="card sideCard">
@@ -247,16 +266,43 @@ function bannerClass(state){
 
 function drawChart(d){
   const cv = $("chart"), ctx = cv.getContext("2d");
-  const W = cv.width, H = cv.height, padL = 64, padR = 16, padT = 18, padB = 34;
+  const W = cv.width, H = cv.height, padL = 64, padR = 92, padT = 18, padB = 34;
   ctx.clearRect(0,0,W,H);
   const cfg = d.config;
+  const bars = d.bars || [];
   const xMax = Math.max(cfg.endMin, d.minutesSinceOpen + 5, 60);
-  let prices = d.chart.map(p=>p[1]).concat(d.scenarioPath.map(p=>p[1]));
+  let prices = bars.flatMap(b=>[b[2],b[3]])
+    .concat(d.scenarioPath.map(p=>p[1]), d.chart.map(p=>p[1]));
   if (!prices.length) prices = [cfg.dipLow, cfg.peak1High];
   let lo = Math.min(...prices, cfg.dipLow) - 8;
   let hi = Math.max(...prices, cfg.peak1High) + 8;
   const X = m => padL + (m / xMax) * (W - padL - padR);
   const Y = p => padT + (hi - p) / (hi - lo) * (H - padT - padB);
+  // zone bands ①②③
+  const zones = [
+    ["①", cfg.peak1Low, cfg.peak1High, "rgba(255,176,46,.13)", "#ffb02e"],
+    ["②", cfg.dipLow, cfg.dipHigh, "rgba(61,220,132,.12)", "#3ddc84"],
+    ["③", cfg.peak2Low, cfg.peak2High, "rgba(77,178,255,.12)", "#4db2ff"],
+  ];
+  ctx.font = "bold 15px sans-serif";
+  for (const [label,zlo,zhi,fill,color] of zones){
+    if (zlo==null || zhi==null) continue;
+    ctx.fillStyle = fill;
+    ctx.fillRect(padL, Y(zhi), W-padL-padR, Y(zlo)-Y(zhi));
+    ctx.fillStyle = color; ctx.textAlign = "left";
+    ctx.fillText(`${label} ${Math.round(zlo).toLocaleString()}–${Math.round(zhi).toLocaleString()}`,
+                 W-padR+8, (Y(zlo)+Y(zhi))/2 + 5);
+  }
+  // stop line
+  if (cfg.stopLine){
+    ctx.strokeStyle = "rgba(255,82,82,.7)"; ctx.setLineDash([4,4]);
+    ctx.beginPath(); ctx.moveTo(padL,Y(cfg.stopLine));
+    ctx.lineTo(W-padR,Y(cfg.stopLine)); ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = "#ff5252"; ctx.textAlign = "left";
+    ctx.fillText(`損切り ${Math.round(cfg.stopLine).toLocaleString()}`,
+                 W-padR+8, Y(cfg.stopLine)+5);
+  }
+  // grid + axes
   ctx.strokeStyle = "#2a3a4c"; ctx.fillStyle = "#8fa5ba";
   ctx.font = "13px sans-serif"; ctx.lineWidth = 1;
   for (let i=0;i<=4;i++){
@@ -274,26 +320,60 @@ function drawChart(d){
   ctx.beginPath();
   d.scenarioPath.forEach(([m,p],i)=> i?ctx.lineTo(X(m),Y(p)):ctx.moveTo(X(m),Y(p)));
   ctx.stroke(); ctx.setLineDash([]);
-  // VWAP
-  ctx.strokeStyle = "rgba(77,178,255,.55)"; ctx.lineWidth = 1.2;
+  // VWAP (from bars, fallback chart)
+  ctx.strokeStyle = "rgba(77,178,255,.8)"; ctx.lineWidth = 1.4;
   ctx.beginPath(); let started=false;
-  for (const [m,,v] of d.chart){ if(v==null) continue;
+  const vwapPts = bars.length
+    ? bars.filter(b=>b[6]!=null).map(b=>[b[0]+0.5, b[6]])
+    : d.chart.filter(p=>p[2]!=null).map(p=>[p[0], p[2]]);
+  for (const [m,v] of vwapPts){
     started?ctx.lineTo(X(m),Y(v)):ctx.moveTo(X(m),Y(v)); started=true; }
   ctx.stroke();
-  // price
-  ctx.strokeStyle = "#ffb02e"; ctx.lineWidth = 2.6;
-  ctx.beginPath();
-  d.chart.forEach(([m,p],i)=> i?ctx.lineTo(X(m),Y(p)):ctx.moveTo(X(m),Y(p)));
-  ctx.stroke();
-  // markers
-  ctx.fillStyle = "#e8f0f8"; ctx.font = "bold 14px sans-serif"; ctx.textAlign="left";
+  // candlesticks (1-min)
+  const bw = Math.max(3, (W-padL-padR)/xMax * 0.65);
+  for (const [m,o,h,l,c] of bars){
+    const x = X(m+0.5), up = c >= o;
+    ctx.strokeStyle = up ? "#3ddc84" : "#ff5252";
+    ctx.fillStyle = up ? "#3ddc84" : "#ff5252";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(x,Y(h)); ctx.lineTo(x,Y(l)); ctx.stroke();
+    const yO = Y(o), yC = Y(c);
+    ctx.fillRect(x-bw/2, Math.min(yO,yC), bw, Math.max(1.5, Math.abs(yC-yO)));
+  }
+  if (!bars.length && d.chart.length){
+    ctx.strokeStyle = "#ffb02e"; ctx.lineWidth = 2.6;
+    ctx.beginPath();
+    d.chart.forEach(([m,p],i)=> i?ctx.lineTo(X(m),Y(p)):ctx.moveTo(X(m),Y(p)));
+    ctx.stroke();
+  }
+  // state transition markers
+  ctx.font = "bold 13px sans-serif"; ctx.textAlign = "left";
+  for (const t of (d.transitions || [])){
+    if (t.minutes < 0 || t.minutes > xMax) continue;
+    const x = X(t.minutes);
+    ctx.strokeStyle = "rgba(232,240,248,.30)"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x,padT); ctx.lineTo(x,H-padB); ctx.stroke();
+    ctx.fillStyle = "#e8f0f8";
+    ctx.save(); ctx.translate(x+3, padT+4); ctx.rotate(Math.PI/2);
+    ctx.fillText(t.state, 0, 0); ctx.restore();
+  }
+  // actual markers ①②③
+  ctx.fillStyle = "#e8f0f8"; ctx.font = "bold 14px sans-serif";
   const marks = [["①",d.markers.peak1],["②",d.markers.dip],["③",d.markers.peak2]];
   for (const [label,val] of marks){
     if (val==null) continue;
-    const y = Y(val);
-    ctx.strokeStyle = "rgba(232,240,248,.35)"; ctx.lineWidth=1;
-    ctx.beginPath(); ctx.moveTo(padL,y); ctx.lineTo(W-padR,y); ctx.stroke();
-    ctx.fillText(`${label} ${Math.round(val).toLocaleString()}円`, padL+6, y-6);
+    ctx.fillText(`${label}実績 ${Math.round(val).toLocaleString()}円`,
+                 padL+6, Y(val)-6);
+  }
+  // current price tag
+  if (d.main.price!=null){
+    const y = Y(d.main.price);
+    ctx.strokeStyle = "rgba(255,176,46,.6)"; ctx.setLineDash([2,3]);
+    ctx.beginPath(); ctx.moveTo(padL,y); ctx.lineTo(W-padR,y);
+    ctx.stroke(); ctx.setLineDash([]);
+    ctx.fillStyle = "#ffb02e"; ctx.textAlign = "left";
+    ctx.font = "bold 15px sans-serif";
+    ctx.fillText(Math.round(d.main.price).toLocaleString(), W-padR+8, y+5);
   }
 }
 
@@ -350,9 +430,16 @@ function render(d){
   const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
   log.innerHTML = d.narration.map(line => {
     const i = line.indexOf("　");
-    return i>0 ? `<div><span class="t">${line.slice(0,i)}</span>${line.slice(i)}</div>`
-               : `<div>${line}</div>`;
+    const cls = line.includes("🎙") ? ' class="announcer"' : "";
+    return i>0 ? `<div${cls}><span class="t">${line.slice(0,i)}</span>${line.slice(i)}</div>`
+               : `<div${cls}>${line}</div>`;
   }).join("");
+  const ann = (d.announcer || {}).latest;
+  if (ann){
+    $("announcerText").innerHTML =
+      `<span class="at">${ann.time}</span>${ann.text}`;
+    speakAnnouncer(ann);
+  }
   if (nearBottom) log.scrollTop = log.scrollHeight;
 
   if (JSON.stringify(d.config) !== JSON.stringify(lastConfig)){
@@ -397,6 +484,26 @@ function render(d){
     : "複合サイン未成立 ― まだ入らない";
   renderScenario(d);
   drawChart(d);
+}
+
+let ttsOn = false, lastSpokenKey = null;
+$("ttsBtn").onclick = () => {
+  ttsOn = !ttsOn;
+  $("ttsBtn").textContent = ttsOn ? "🔊 音声ON" : "🔇 音声OFF";
+  $("ttsBtn").className = ttsOn ? "on" : "";
+  if (!ttsOn && window.speechSynthesis) speechSynthesis.cancel();
+};
+function speakAnnouncer(line){
+  if (!ttsOn || !line || !window.speechSynthesis) return;
+  const key = line.time + "|" + line.text;
+  if (key === lastSpokenKey) return;
+  lastSpokenKey = key;
+  speechSynthesis.cancel();
+  const u = new SpeechSynthesisUtterance(line.text);
+  u.lang = "ja-JP"; u.rate = 1.15;
+  const ja = speechSynthesis.getVoices().find(v => v.lang.startsWith("ja"));
+  if (ja) u.voice = ja;
+  speechSynthesis.speak(u);
 }
 
 let ws;

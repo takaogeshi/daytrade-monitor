@@ -113,6 +113,7 @@ class SymbolState:
         self.peak_minute_vol = 0.0
         self.chart = []
         self._last_chart_min = -999
+        self.bars = {}  # minute -> [minute, o, h, l, c, vol, vwap]
 
     @property
     def vwap(self):
@@ -159,6 +160,18 @@ class SymbolState:
         cutoff = now - datetime.timedelta(minutes=10)
         while self.trades and self.trades[0][0] < cutoff:
             self.trades.popleft()
+        mi = int(math.floor(minutes))
+        if mi >= 0:
+            bar = self.bars.get(mi)
+            if bar is None:
+                self.bars[mi] = [mi, price, price, price, price,
+                                 size or 0, self.vwap]
+            else:
+                bar[2] = max(bar[2], price)
+                bar[3] = min(bar[3], price)
+                bar[4] = price
+                bar[5] += size or 0
+                bar[6] = self.vwap
         if minutes - self._last_chart_min >= 1.0 / 12.0:
             self._last_chart_min = minutes
             self.chart.append([round(minutes, 2), price,
@@ -241,12 +254,193 @@ class Monitor:
         self.composite_peak_price = None
         self.composite_valley_time = None
         self.composite_valley_price = None
+        # v3 実況アナウンサー（予測しない。規律維持が仕事）
+        self.announcer_lines = []
+        self.latest_announcer = None
+        self._ann_last = {}       # category -> datetime
+        self._ann_open_done = False
+        self._ann_rng = random.Random(20261214)
 
     def narrate(self, text):
         t = self.clock.now().strftime("%H:%M:%S")
         self.narration.append(f"{t}　{text}")
         if len(self.narration) > 300:
             self.narration = self.narration[-300:]
+
+    def announce(self, text, category="general", cooldown=0):
+        """アナウンサー実況。断定は複合サイン成立時のみ（呼び出し側で担保）。"""
+        now = self.clock.now()
+        last = self._ann_last.get(category)
+        if cooldown and last and (now - last).total_seconds() < cooldown:
+            return False
+        self._ann_last[category] = now
+        self._ann_last["_any"] = now
+        line = {"time": now.strftime("%H:%M:%S"), "text": text,
+                "category": category, "state": self.state,
+                "price": self.main.price}
+        self.announcer_lines.append(line)
+        self.latest_announcer = line
+        self.narrate(f"🎙 {text}")
+        return True
+
+    def _pick(self, pool):
+        return self._ann_rng.choice(pool)
+
+    def _velocity(self, seconds=60):
+        """直近 seconds 秒の価格速度（円/分）。"""
+        m = self.main
+        if m.price is None or not m.trades:
+            return None
+        cutoff = self.clock.now() - datetime.timedelta(seconds=seconds)
+        past = None
+        for t, p, _s, _a in m.trades:
+            if t >= cutoff:
+                past = (t, p)
+                break
+        if past is None:
+            return None
+        dt = (self.clock.now() - past[0]).total_seconds()
+        if dt < 10:
+            return None
+        return (m.price - past[1]) / dt * 60.0
+
+    def _announcer_tick(self, aux):
+        """状態・速度・約定方向・乖離・複合サインから実況文を生成する。
+
+        原則: 複合サイン未成立の間はすべて留保付き（まだわからない/
+        まだ入らない）。断定文は _composite_narration 側でのみ出す。
+        """
+        m = self.main
+        price = m.price
+        minutes = self.clock.minutes_since_open()
+        if price is None or minutes < 0 or minutes > 90:
+            return
+        if self.state in ("見送り", "終了"):
+            return
+        buy_ratio = aux.get("buy_ratio")
+        vel = self._velocity(60)
+        comp = self.composite
+        peak_lit = sum(1 for k in ("a", "b", "d") if comp.get(k))
+        valley_lit = sum(1 for k in ("a", "b", "d")
+                         if comp.get("mirror", {}).get(k))
+        in_dip = self.state.startswith("②")
+
+        # 寄り付き
+        if not self._ann_open_done and m.open_price:
+            self._ann_open_done = True
+            prev = (self.scenario or {}).get("prev_close")
+            base = prev or self._base_config.get("openZone")
+            pattern = (self.scenario or {}).get("pattern", "B")
+            if base:
+                gap = (m.open_price / base - 1) * 100
+                expect = (self._base_config.get("openZone") or base)
+                over = abs(m.open_price - expect) > abs(expect) * 0.005
+                direction = "ギャップアップ" if gap >= 0 else "ギャップダウン"
+                read = ("読み通り" if (gap >= 0) == (pattern == "B")
+                        else "読みとは逆")
+                self.announce(self._pick([
+                    f"寄り付いた。{abs(gap):.1f}%{'高' if gap>=0 else '安'}、"
+                    f"{read}{direction}で始まった。"
+                    f"予測{'を超えた' if over else 'の範囲内'}。"
+                    "でも山の形はまだわからない。",
+                    f"寄り付き{m.open_price:,.0f}円、{read}。"
+                    "ここからが本番。まだ何も決まっていない。",
+                ]), "open")
+            return
+
+        # シナリオ乖離（留保付き）
+        if self.divergence and self.divergence.get("over"):
+            self.announce(self._pick([
+                "シナリオから離れてきた。読みが外れているかもしれない。"
+                "ゾーンより実測を優先。まだ入らない。",
+                "想定経路とずれている。朝の読みは疑ってかかる。"
+                "まだわからない。",
+            ]), "divergence", cooldown=300)
+
+        # 強い買い／売り（断定しない）
+        if buy_ratio is not None and vel is not None:
+            if buy_ratio >= 0.65 and vel > 2 and not in_dip:
+                self.announce(self._pick([
+                    "買い注文が大幅に上回っている。まだ上がりそう。"
+                    "でもピークかどうかはまだわからない。",
+                    "買いが強い。追いかけるな、山が立つまで待つ。"
+                    "まだわからない。",
+                ]), "strong_buy", cooldown=150)
+            elif buy_ratio <= 0.35 and vel < -2 and in_dip:
+                self.announce(self._pick([
+                    "売り注文がまだ優勢。底かどうかはまだわからない。"
+                    "まだ入らない。",
+                    "下げ圧力が強い。押し目かもしれないが、"
+                    "まだわからない。",
+                ]), "strong_sell", cooldown=150)
+            elif buy_ratio >= 0.60 and vel > 2 and in_dip:
+                self.announce(self._pick([
+                    "買いが戻ってきた。底打ちかもしれない。"
+                    f"複合サインは{valley_lit}/3。まだわからない。",
+                    "下げ止まりの気配。でも3条件が揃うまでは"
+                    "まだ入らない。",
+                ]), "dip_rebound", cooldown=150)
+
+        # 減速（なだらか）
+        secs_high = aux.get("secs_since_high") or 0
+        if (not in_dip and m.high and price < m.high
+                and 60 <= secs_high <= 240
+                and vel is not None and abs(vel) <= 2
+                and self.state in ("待機", "①接近", "①確認")):
+            self.announce(self._pick([
+                "チャートがなだらかになってきた。"
+                "買いが尽きてきたかもしれない。でもピークかどうか"
+                "まだわからない。",
+                f"高値{m.high:,.0f}円から{int(secs_high)}秒、"
+                "高値を更新できない。まだわからない。"
+                f"複合サインは{peak_lit}/3。",
+            ]), "deceleration", cooldown=180)
+
+        # 下げ（複合未成立なら留保）
+        if (not in_dip and m.high and vel is not None and vel < -3
+                and not comp.get("complete")
+                and self.state in ("①接近", "①確認", "③接近")):
+            self.announce(self._pick([
+                f"下がった。でもまだわからない。"
+                f"複合サインは{peak_lit}/3。まだ入らない。",
+                "下げに入ったように見える。でも3条件が揃うまでは"
+                "まだわからない。",
+            ]), "dip_move", cooldown=180)
+
+        # ハートビート（45秒以上実況がなければ）
+        last_any = self._ann_last.get("_any")
+        if (last_any is None
+                or (self.clock.now() - last_any).total_seconds() >= 50):
+            peer_note = ""
+            if self.peer.price and self.peer.open_price:
+                pc = (self.peer.price / self.peer.open_price - 1) * 100
+                peer_note = f"同業は寄りから{pc:+.1f}%。"
+            fut_note = ""
+            if self.futures_available and aux.get("fut_dd") is not None:
+                fut_note = f"先物は高値から−{aux['fut_dd']:.2f}%。"
+            gate = valley_lit if in_dip else peak_lit
+            if gate >= 3:
+                # 複合成立中は断定可。③局面では利確検討として言う
+                if self.state.startswith("③"):
+                    text = (f"{self.state}、{price:,.0f}円。"
+                            "複合サイン3/3。③の利確検討。"
+                            "でも大きく入らないで。")
+                elif in_dip:
+                    text = (f"{self.state}、{price:,.0f}円。"
+                            "複合サイン3/3。利確＋買い検討。"
+                            "でも大きく入らないで。")
+                else:
+                    text = (f"{self.state}、{price:,.0f}円。"
+                            "複合サイン3/3。売り検討。"
+                            "でも大きく入らないで。")
+                self.announce(text, "heartbeat", cooldown=180)
+                return
+            self.announce(self._pick([
+                f"様子見。{self.state}、現在{price:,.0f}円。"
+                f"複合サインは{gate}/3。まだ入らない。",
+                f"{self.state}、{price:,.0f}円。{peer_note}{fut_note}"
+                "まだわからない。",
+            ]), "heartbeat", cooldown=50)
 
     def set_state(self, new_state, detail=""):
         if new_state != self.state:
@@ -513,6 +707,12 @@ class Monitor:
             self.narrate(
                 "複合サイン成立。高値更新の失敗、出来高ピークアウト、"
                 "VWAP割れが揃った。売り検討。")
+            self.announce(self._pick([
+                "転換した。下げに入った。売りシグナル点灯。"
+                "でも大きく入らないで。",
+                "3条件が揃った。ここが売り検討の場面。"
+                "でも大きく入らないで。",
+            ]), "composite_peak")
         if (self.state in ("②接近", "②確認")
                 and comp["mirror"]["complete"]
                 and not self._composite_narrated["valley"]):
@@ -522,6 +722,12 @@ class Monitor:
             self.narrate(
                 "複合サイン成立。安値更新の失敗、売り圧力の後退、"
                 "VWAP回復が揃った。利確＋買い検討。")
+            self.announce(self._pick([
+                "底打ちの3条件が揃った。利確＋買い検討の場面。"
+                "でも大きく入らないで。",
+                "売り尽くしが確認できた。ここが買い検討。"
+                "でも大きく入らないで。",
+            ]), "composite_valley")
 
     def evaluate(self):
         cfg = self.config
@@ -576,6 +782,10 @@ class Monitor:
                         "3条件が揃うまで待つ。"
                         f"損切りは{cfg['stopLine']}円超え。")
                 self.set_state("①確認", detail)
+                if not self.composite["complete"]:
+                    self.announce(
+                        "①確認（弱）。まだ入らない。"
+                        "3条件が揃うまで待つ。", "weak_peak")
         elif self.state == "①確認":
             if price <= cfg["dipHigh"] + 10:
                 self.phase_low = price
@@ -604,6 +814,10 @@ class Monitor:
                         "安値更新の失敗・売り圧力の後退・VWAP回復の"
                         "3条件が揃うまで待つ。")
                 self.set_state("②確認", detail)
+                if not self.composite["mirror"]["complete"]:
+                    self.announce(
+                        "②確認（弱）。まだ入らない。"
+                        "3条件が揃うまで待つ。", "weak_valley")
             elif minutes > cfg["peak2ByMin"] + 15:
                 self.set_state("シナリオ崩れ",
                                "押し目が深すぎる／長すぎる。③想定を外れた。")
@@ -646,6 +860,7 @@ class Monitor:
 
     def payload(self):
         sig_items, aux = self.evaluate()
+        self._announcer_tick(aux)
         cfg = self.config
         m, p, f = self.main, self.peer, self.futures
         minutes = self.clock.minutes_since_open()
@@ -682,6 +897,19 @@ class Monitor:
             "mirrorSignals": self.mirror_signals(),
             "narration": self.narration[-80:],
             "chart": m.chart,
+            "bars": [m.bars[k] for k in sorted(m.bars)],
+            "announcer": {
+                "latest": self.latest_announcer,
+                "lines": self.announcer_lines[-40:],
+            },
+            "transitions": [
+                {"minutes": round(
+                    (datetime.datetime.fromisoformat(t["time"])
+                     - self.clock.now().replace(
+                         hour=9, minute=0, second=0,
+                         microsecond=0)).total_seconds() / 60.0, 2),
+                 "state": t["state"], "price": t["price"]}
+                for t in self.transitions],
             "scenarioPath": scenario_path,
             "markers": {
                 "peak1": self.peak1_actual, "dip": self.dip_actual,
@@ -790,6 +1018,7 @@ class Monitor:
             },
             "transitions": self.transitions,
             "narration": self.narration,
+            "announcer_lines": self.announcer_lines,
         }
         try:
             os.makedirs(RECORDS_DIR, exist_ok=True)
