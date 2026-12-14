@@ -222,27 +222,63 @@ class SymbolState:
         return vol, ratio
 
 
-class Monitor:
-    def __init__(self, sim=False, speed=60.0):
-        self.clock = Clock(sim=sim, speed=speed)
+class SharedMarket:
+    """全候補で共有する市場状態（日経先物）。"""
+
+    def __init__(self):
+        self.futures = SymbolState("N225")
+        self.futures_available = False
+
+
+class Engine:
+    """候補1銘柄分の監視エンジン（状態機械・シグナル・複合ゲート・
+    バー・アナウンサー）。複数候補は Monitor（統括）が束ねる。"""
+
+    def __init__(self, sim=False, speed=60.0, clock=None, shared=None,
+                 sink=None, meta=None, is_active_fn=None):
+        self.clock = clock or Clock(sim=sim, speed=speed)
         self.sim = sim
+        self.shared = shared or SharedMarket()
+        self.sink = sink
+        self.meta = meta or {}
+        self.is_active_fn = is_active_fn or (lambda: True)
         self.config = dict(DEFAULT_CONFIG)
         self.badge = "シミュレーション" if sim else "接続なし"
         self.narration = []
         self.scenario = None
-        self.scenario_key = None
         self.transitions = []
         self.max_signal_lit = 0
-        self.record_written = False
         self._base_config = dict(self.config)
         self.reset_session()
+
+    @property
+    def futures(self):
+        return self.shared.futures
+
+    @property
+    def futures_available(self):
+        return self.shared.futures_available
+
+    @futures_available.setter
+    def futures_available(self, v):
+        self.shared.futures_available = v
+
+    @property
+    def display_name(self):
+        return (symbol_name(self.config["symbol"],
+                            (self.scenario or {}).get("symbol_name"))
+                or str(self.config["symbol"]))
+
+    def _key_event(self, kind, text):
+        """統括へ重要イベントを通知（非表示銘柄のタブ点滅・
+        メインログへの銘柄名付き実況用）。"""
+        if self.sink:
+            self.sink(self, kind, text)
 
     def reset_session(self):
         cfg = self.config
         self.main = SymbolState(cfg["symbol"])
         self.peer = SymbolState(cfg["peerSymbol"])
-        self.futures = SymbolState("N225")
-        self.futures_available = False
         self.state = "待機"
         self.state_since = self.clock.now()
         self.phase_high = None
@@ -304,6 +340,8 @@ class Monitor:
         self._ann_last["_any"] = now
         line = {"time": now.strftime("%H:%M:%S"), "text": text,
                 "category": category, "state": self.state,
+                "symbol": self.config["symbol"],
+                "name": self.display_name,
                 "price": self.main.price}
         self.announcer_lines.append(line)
         self.latest_announcer = line
@@ -481,6 +519,17 @@ class Monitor:
             })
             self.narrate(f"【{new_state}】{detail}")
             self._last_signal_count = -1
+            if new_state == "①確認":
+                weak = not self.composite.get("complete")
+                self._key_event(
+                    "confirm1_weak" if weak else "confirm1",
+                    f"{self.display_name}で①確認"
+                    + ("（弱）。複合サインは未成立。まだ入らない。"
+                       if weak else "。複合サインも成立。売り検討。"))
+            elif new_state == "シナリオ崩れ":
+                self._key_event(
+                    "broken",
+                    f"{self.display_name}はシナリオ崩れ。{detail}")
 
     def _anchor_zones_to_open(self, price, minutes):
         """寄り付き実績でゾーンを再錨する（朝の想定との差を吸収）。"""
@@ -734,6 +783,10 @@ class Monitor:
             self.narrate(
                 "複合サイン成立。高値更新の失敗、出来高ピークアウト、"
                 "VWAP割れが揃った。売り検討。")
+            self._key_event(
+                "composite_peak",
+                f"{self.display_name}で複合サイン成立。売り検討。"
+                "でも大きく入らないで。")
             self.announce(self._pick([
                 "転換した。下げに入った。売りシグナル点灯。"
                 "でも大きく入らないで。",
@@ -749,6 +802,10 @@ class Monitor:
             self.narrate(
                 "複合サイン成立。安値更新の失敗、売り圧力の後退、"
                 "VWAP回復が揃った。利確＋買い検討。")
+            self._key_event(
+                "composite_valley",
+                f"{self.display_name}で複合サイン成立（押し目）。"
+                "利確＋買い検討。でも大きく入らないで。")
             self.announce(self._pick([
                 "底打ちの3条件が揃った。利確＋買い検討の場面。"
                 "でも大きく入らないで。",
@@ -885,9 +942,11 @@ class Monitor:
             self.mountain = {"peak": False, "valley": False}
         return sig_items, aux
 
-    def payload(self):
+    def candidate_payload(self, active=True):
         sig_items, aux = self.evaluate()
-        self._announcer_tick(aux)
+        if active:
+            # フル実況は表示中銘柄のみ。他銘柄は重要イベントだけ
+            self._announcer_tick(aux)
         cfg = self.config
         m, p, f = self.main, self.peer, self.futures
         minutes = self.clock.minutes_since_open()
@@ -898,6 +957,15 @@ class Monitor:
             "clock": self.clock.now().strftime("%H:%M:%S"),
             "minutesSinceOpen": round(minutes, 1),
             "state": self.state,
+            "rank": self.meta.get("rank", 0),
+            "factorJa": self.meta.get("factor_ja"),
+            "alert": bool(self.state == "①確認"
+                          or (self.composite.get("complete")
+                              and self.state in ("①接近", "①確認"))
+                          or (self.composite.get("mirror", {})
+                              .get("complete")
+                              and self.state in ("②接近", "②確認"))),
+            "broken": self.state == "シナリオ崩れ",
             "config": cfg,
             "main": {
                 "symbol": m.symbol,
@@ -907,6 +975,14 @@ class Monitor:
                 "bid": m.bid, "ask": m.ask,
                 "high": m.high, "low": m.low,
                 "vwap": round(m.vwap, 1) if m.vwap else None,
+                "prevClose": (self.scenario or {}).get("prev_close"),
+                "changePct": (
+                    round((m.price / ((self.scenario or {})
+                                      .get("prev_close")
+                                      or m.open_price) - 1) * 100, 2)
+                    if m.price and ((self.scenario or {})
+                                    .get("prev_close")
+                                    or m.open_price) else None),
                 "buyRatio": (round(aux["buy_ratio"] * 100)
                              if aux["buy_ratio"] is not None else None),
                 "vol60": aux["vol60"],
@@ -1008,10 +1084,8 @@ class Monitor:
             if scn.get("invalidation_ja"):
                 self.narrate(f"無効化条件：{scn['invalidation_ja']}")
 
-    def write_record(self):
-        """答え合わせ記録を records/YYYY-MM-DD.json に保存する。"""
-        if self.record_written:
-            return None
+    def record_dict(self):
+        """銘柄分の答え合わせ記録（統括が束ねて保存する）。"""
         m = self.main
         def iso(t):
             return t.isoformat() if t else None
@@ -1053,7 +1127,204 @@ class Monitor:
             "transitions": self.transitions,
             "narration": self.narration,
             "announcer_lines": self.announcer_lines,
+            "rank": self.meta.get("rank", 0),
+            "factor_ja": self.meta.get("factor_ja"),
+            "symbol": self.config["symbol"],
+            "name": self.display_name,
         }
+        return record
+
+    def apply_config(self, new_cfg):
+        for k, v in new_cfg.items():
+            if k in self.config and v is not None:
+                self.config[k] = v
+        self._base_config = dict(self.config)
+        self.reset_session()
+        self.narration = []
+        self.narrate("設定を更新し、セッションをリセットした。")
+
+
+def candidate_scenarios(scn):
+    """scenario.json v2 の candidates を銘柄ごとのシナリオへ展開する。
+
+    candidates が無ければ従来形式（トップレベル単一銘柄）から合成する。
+    順位は配列順で、先頭が主役。最大3候補。
+    """
+    raw = scn.get("candidates")
+    if not isinstance(raw, list) or not raw:
+        raw = [{
+            "symbol": scn.get("symbol"),
+            "symbol_name": scn.get("symbol_name"),
+            "peer": scn.get("peer_symbol"),
+            "peer_name": scn.get("peer_name"),
+            "pattern": scn.get("pattern"),
+            "zones": scn.get("zones"),
+            "shares_guide": scn.get("shares_guide"),
+            "invalidation_ja": scn.get("invalidation_ja"),
+            "notes_ja": scn.get("narration_notes_ja"),
+            "factor_ja": scn.get("factor_ja"),
+            "prev_close": scn.get("prev_close"),
+        }]
+    out = []
+    for rank, cand in enumerate(raw[:3]):
+        if not isinstance(cand, dict) or not cand.get("symbol"):
+            continue
+        merged = {
+            "date": scn.get("date"),
+            "judgement": scn.get("judgement"),
+            "material": scn.get("material", {}),
+            "loss_limit": scn.get("loss_limit"),
+            "time_windows": cand.get("time_windows")
+                            or scn.get("time_windows", {}),
+            "pattern": cand.get("pattern") or scn.get("pattern"),
+            "pattern_label": cand.get("pattern_label")
+                             or scn.get("pattern_label"),
+            "symbol": cand.get("symbol"),
+            "symbol_name": cand.get("symbol_name"),
+            "peer_symbol": cand.get("peer") or cand.get("peer_symbol"),
+            "peer_name": cand.get("peer_name"),
+            "zones": cand.get("zones") or {},
+            "shares_guide": cand.get("shares_guide"),
+            "invalidation_ja": cand.get("invalidation_ja"),
+            "narration_notes_ja": cand.get("notes_ja")
+                                  or cand.get("narration_notes_ja"),
+            "prev_close": cand.get("prev_close"),
+            "factor_ja": cand.get("factor_ja"),
+        }
+        meta = {"rank": rank, "factor_ja": cand.get("factor_ja")}
+        out.append((meta, merged))
+    return out
+
+
+class Monitor:
+    """統括。候補（最大3銘柄）ごとに Engine を持ち、表示中銘柄の
+    フル実況と、他銘柄の重要イベント通知を束ねる。"""
+
+    def __init__(self, sim=False, speed=60.0):
+        self.clock = Clock(sim=sim, speed=speed)
+        self.sim = sim
+        self.shared = SharedMarket()
+        self.badge = "シミュレーション" if sim else "接続なし"
+        self.scenario = None
+        self.scenario_key = None
+        self.narration = []        # 統括ログ（非表示銘柄の重要イベント等）
+        self.key_events = []       # {time, symbol, name, kind, text}
+        self.active_index = 0
+        self.record_written = False
+        self.sub_version = 0       # IB購読集合の世代
+        self.engines = [self._make_engine(0, {})]
+
+    def _make_engine(self, rank, meta):
+        meta = dict(meta, rank=rank)
+        return Engine(
+            sim=self.sim, clock=self.clock, shared=self.shared,
+            sink=self._on_key_event, meta=meta,
+            is_active_fn=lambda r=rank: self.active_index == r)
+
+    @property
+    def primary(self):
+        return self.engines[0]
+
+    @property
+    def config(self):
+        return self.primary.config
+
+    @property
+    def main(self):
+        return self.primary.main
+
+    @property
+    def peer(self):
+        return self.primary.peer
+
+    @property
+    def futures(self):
+        return self.shared.futures
+
+    @property
+    def futures_available(self):
+        return self.shared.futures_available
+
+    @futures_available.setter
+    def futures_available(self, v):
+        self.shared.futures_available = v
+
+    def narrate(self, text):
+        t = self.clock.now().strftime("%H:%M:%S")
+        self.narration.append(f"{t}　{text}")
+        if len(self.narration) > 300:
+            self.narration = self.narration[-300:]
+
+    def _on_key_event(self, engine, kind, text):
+        ev = {"time": self.clock.now().strftime("%H:%M:%S"),
+              "symbol": engine.config["symbol"],
+              "name": engine.display_name, "kind": kind, "text": text}
+        self.key_events.append(ev)
+        if len(self.key_events) > 200:
+            self.key_events = self.key_events[-200:]
+        # 表示中銘柄は自身のログで実況済み。他銘柄分だけ統括ログへ
+        if not engine.is_active_fn():
+            self.narrate(f"🎙 {text}")
+
+    def set_active(self, index):
+        if 0 <= index < len(self.engines):
+            self.active_index = index
+
+    def subscription_symbols(self):
+        """IB購読対象（候補＋同業、重複除去）。"""
+        syms = []
+        for e in self.engines:
+            for sym in (e.config["symbol"], e.config["peerSymbol"]):
+                if sym and sym not in syms:
+                    syms.append(sym)
+        return syms
+
+    def apply_scenario(self, scn):
+        self.scenario = scn
+        pairs = candidate_scenarios(scn)
+        if not pairs:
+            pairs = [({"rank": 0}, scn)]
+        self.engines = [self._make_engine(rank, meta)
+                        for rank, (meta, _m) in enumerate(pairs)]
+        self.active_index = 0
+        for engine, (_meta, merged) in zip(self.engines, pairs):
+            engine.apply_scenario(merged)
+        self.sub_version += 1
+        if len(self.engines) > 1:
+            names = "、".join(
+                f"{i + 1}.{e.config['symbol']} {e.display_name}"
+                + (f"（{e.meta['factor_ja']}）"
+                   if e.meta.get("factor_ja") else "")
+                for i, e in enumerate(self.engines))
+            self.narrate(f"候補{len(self.engines)}銘柄を監視する：{names}。"
+                         "主役は寄り付きの動きで決まる。")
+
+    def apply_config(self, new_cfg):
+        self.primary.apply_config(new_cfg)
+        self.sub_version += 1
+
+    def payload(self):
+        cands = [e.candidate_payload(active=(i == self.active_index))
+                 for i, e in enumerate(self.engines)]
+        # トップレベルは主役候補（従来形式の互換）＋統括情報
+        top = dict(cands[0])
+        top["badge"] = self.badge
+        top["scenario"] = scenario_summary(self.scenario)
+        top["candidates"] = cands
+        top["activeIndex"] = self.active_index
+        top["keyEvents"] = self.key_events[-40:]
+        return top
+
+    def write_record(self):
+        """答え合わせ記録（銘柄別）を records/YYYY-MM-DD.json に保存。"""
+        if self.record_written:
+            return None
+        primary = self.primary.record_dict()
+        record = dict(primary)
+        record["scenario"] = self.scenario
+        record["candidates"] = [e.record_dict() for e in self.engines]
+        record["key_events"] = self.key_events
+        record["global_narration"] = self.narration
         try:
             os.makedirs(RECORDS_DIR, exist_ok=True)
             path = os.path.join(
@@ -1067,14 +1338,6 @@ class Monitor:
             print(f"記録の保存に失敗: {e}")
             return None
 
-    def apply_config(self, new_cfg):
-        for k, v in new_cfg.items():
-            if k in self.config and v is not None:
-                self.config[k] = v
-        self._base_config = dict(self.config)
-        self.reset_session()
-        self.narration = []
-        self.narrate("設定を更新し、セッションをリセットした。")
 
 
 def scenario_summary(scn):
@@ -1101,6 +1364,16 @@ def scenario_summary(scn):
             "expectedRangeYen": mat.get("expected_range_yen"),
         },
         "sharesGuide": scn.get("shares_guide"),
+        "lossLimit": scn.get("loss_limit"),
+        "factorJa": scn.get("factor_ja"),
+        "candidates": [
+            {"symbol": m.get("symbol"),
+             "symbolName": symbol_name(m.get("symbol"),
+                                       m.get("symbol_name")),
+             "factorJa": m.get("factor_ja"),
+             "sharesGuide": m.get("shares_guide"),
+             "invalidationJa": m.get("invalidation_ja")}
+            for _meta, m in candidate_scenarios(scn)],
         "invalidationJa": scn.get("invalidation_ja"),
         "narrationNotesJa": scn.get("narration_notes_ja"),
     }
@@ -1232,8 +1505,6 @@ def interp(path, x):
 
 
 async def sim_task(monitor):
-    rng = random.Random(5802)
-    open_offset = float(os.environ.get("SIM_OPEN_OFFSET", "0") or 0)
     # シナリオ取り込み前に寄り付き再錨が走らないよう待つ（最大5秒）
     for _ in range(50):
         if monitor.scenario is not None:
@@ -1241,46 +1512,78 @@ async def sim_task(monitor):
         await asyncio.sleep(0.1)
     monitor.clock.start_sim()
     monitor.narrate(
-        "シミュレーション開始。寄り付き想定1450円、鏡像シナリオを再生する。")
-    peer_base, fut_base = 2350.0, 58640.0
+        f"シミュレーション開始。候補{len(monitor.engines)}銘柄の"
+        "鏡像シナリオを再生する。")
+    # 候補ごとの位相（分）・振幅・型。2番目は遅れて浅く、
+    # 3番目は損切りを上抜けてシナリオ崩れになる想定
+    variants = [(0.0, 1.0, "mirror"), (7.0, 0.75, "mirror"),
+                (-2.0, 1.0, "break")]
+    rngs = {}
+    peer_bases = {}
+    fut_base = 58640.0
+    fut_rng = random.Random(225)
     while True:
         minutes = monitor.clock.minutes_since_open()
         if minutes > 95:
             await asyncio.sleep(1.0)
             continue
-        base = interp(SIM_PATH, minutes) + open_offset
-        slope = interp(SIM_PATH, minutes + 1) - base
-        if minutes < 10:
-            vol_factor = 1.6
-        elif 16 < minutes < 26:
-            vol_factor = 0.55
-        else:
-            vol_factor = 1.0
-        for _ in range(rng.randint(1, 4)):
-            noise = rng.gauss(0, 1.1)
-            price = round((base + noise) * 2) / 2
-            if slope > 0.3:
-                buy_prob = 0.68
-            elif slope < -0.3:
-                buy_prob = 0.32
+        rel_main = 0.0
+        for idx, engine in enumerate(monitor.engines):
+            cfg = engine.config
+            rng = rngs.setdefault(idx, random.Random(5802 + idx * 137))
+            phase, amp, kind = variants[min(idx, len(variants) - 1)]
+            open_p = cfg["openZone"] or 1450
+            peak_mid = (cfg["peak1Low"] + cfg["peak1High"]) / 2
+            scale = max(peak_mid - open_p, 1.0) * amp
+            t = max(0.0, minutes - phase)
+            # SIM_PATH を寄り付き=0、①山=1 に正規化して銘柄ごとに伸縮
+            base = open_p + (interp(SIM_PATH, t) - 1450) / 25.0 * scale
+            if kind == "break" and minutes > 6:
+                base += (minutes - 6) * scale * 0.16
+            slope = ((interp(SIM_PATH, t + 1) - 1450) / 25.0 * scale
+                     - (base - open_p))
+            if kind == "break" and minutes > 6:
+                slope = abs(slope) + scale * 0.16
+            if kind == "break" and minutes > 6:
+                vol_factor = 2.2  # 出来高を伴う上抜け＝シナリオ崩れ
+            elif t < 10:
+                vol_factor = 1.6
+            elif 16 < t < 26:
+                vol_factor = 0.55
             else:
-                buy_prob = 0.5
-            is_buy = rng.random() < buy_prob
-            monitor.main.on_quote(price - 0.5, price + 0.5)
-            trade_price = price + 0.5 if is_buy else price - 0.5
-            size = int(rng.lognormvariate(6.2, 0.7) * vol_factor)
-            monitor.on_main_trade(trade_price, size)
-        rel = (base - 1450) / 1450
-        peer_price = round(peer_base * (1 + rel * 1.15) + rng.gauss(0, 2))
-        monitor.peer.on_quote(peer_price - 1, peer_price + 1)
-        monitor.peer.on_trade(monitor.clock.now(), minutes, peer_price,
-                              rng.randint(100, 900))
+                vol_factor = 1.0
+            tick = 0.5 if open_p < 3000 else 1.0
+            for _ in range(rng.randint(1, 4)):
+                noise = rng.gauss(0, scale * 0.045)
+                price = round((base + noise) / tick) * tick
+                if slope > scale * 0.012:
+                    buy_prob = 0.68
+                elif slope < -scale * 0.012:
+                    buy_prob = 0.32
+                else:
+                    buy_prob = 0.5
+                is_buy = rng.random() < buy_prob
+                engine.main.on_quote(price - tick, price + tick)
+                trade_price = price + tick if is_buy else price - tick
+                size = int(rng.lognormvariate(6.2, 0.7) * vol_factor)
+                engine.on_main_trade(trade_price, size)
+            rel = (base - open_p) / open_p
+            if idx == 0:
+                rel_main = rel
+            peer_base = peer_bases.setdefault(
+                idx, round(open_p * (1.62 if idx == 0 else 0.94)))
+            peer_price = round(peer_base * (1 + rel * 1.15)
+                               + rng.gauss(0, peer_base * 0.001))
+            engine.peer.on_quote(peer_price - 1, peer_price + 1)
+            engine.peer.on_trade(monitor.clock.now(), minutes, peer_price,
+                                 rng.randint(100, 900))
         fut_price = round(
-            (fut_base * (1 + rel * 0.45) + rng.gauss(0, 12)) / 5) * 5
+            (fut_base * (1 + rel_main * 0.45)
+             + fut_rng.gauss(0, 12)) / 5) * 5
         monitor.futures_available = True
         monitor.futures.on_quote(fut_price - 5, fut_price + 5)
         monitor.futures.on_trade(monitor.clock.now(), minutes, fut_price,
-                                 rng.randint(1, 20))
+                                 fut_rng.randint(1, 20))
         await asyncio.sleep(0.1)
 
 
@@ -1335,13 +1638,12 @@ async def ib_task(monitor):
             continue
         try:
             ib.reqMarketDataType(1)
-            cfg = monitor.config
+            sub_version = monitor.sub_version
             contracts = {}
-            for key, sym in (("main", cfg["symbol"]),
-                             ("peer", cfg["peerSymbol"])):
+            for sym in monitor.subscription_symbols():
                 c = Stock(sym, "TSEJ", "JPY")
                 await ib.qualifyContractsAsync(c)
-                contracts[key] = c
+                contracts[sym] = c
             try:
                 details = []
                 for _sym, _ex in (("N225", "OSE.JPN"),
@@ -1358,7 +1660,7 @@ async def ib_task(monitor):
                                "lastTradeDateOrContractMonth", "") >= today]
                 cands.sort(key=lambda c: c.lastTradeDateOrContractMonth)
                 if cands:
-                    contracts["futures"] = cands[0]
+                    contracts["__futures__"] = cands[0]
                     monitor.futures_available = True
                     name = (cands[0].localSymbol
                             or cands[0].lastTradeDateOrContractMonth)
@@ -1366,30 +1668,39 @@ async def ib_task(monitor):
             except Exception as e:
                 monitor.narrate(
                     f"日経225先物の解決に失敗（{e}）。先物なしで続行する。")
-            states = {"main": monitor.main, "peer": monitor.peer,
-                      "futures": monitor.futures}
             seen = {}
 
-            def make_handlers(key):
-                st = states[key]
-
+            def make_handlers(sym):
                 def on_update(ticker):
+                    # 同じ銘柄が複数候補の主役／同業を兼ねる場合は
+                    # 該当する全エンジンへ配る
+                    targets = []
+                    if sym == "__futures__":
+                        targets.append((None, monitor.futures))
+                    else:
+                        for e in monitor.engines:
+                            if e.config["symbol"] == sym:
+                                targets.append((e, e.main))
+                            if e.config["peerSymbol"] == sym:
+                                targets.append((None, e.peer))
                     if (ticker.bid and ticker.bid > 0) or \
                             (ticker.ask and ticker.ask > 0):
-                        st.on_quote(ticker.bid, ticker.ask)
+                        for _e, st in targets:
+                            st.on_quote(ticker.bid, ticker.ask)
                     ticks = ticker.tickByTicks
                     idx = seen.get(id(ticker), 0)
                     for tick in ticks[idx:]:
                         price = getattr(tick, "price", None)
                         size = getattr(tick, "size", 0)
                         if price:
-                            if key == "main":
-                                monitor.on_main_trade(price, size)
-                            else:
-                                st.on_trade(
-                                    monitor.clock.now(),
-                                    monitor.clock.minutes_since_open(),
-                                    price, size)
+                            for e, st in targets:
+                                if e is not None:
+                                    e.on_main_trade(price, size)
+                                else:
+                                    st.on_trade(
+                                        monitor.clock.now(),
+                                        monitor.clock.minutes_since_open(),
+                                        price, size)
                     seen[id(ticker)] = len(ticks)
 
                 return on_update
@@ -1415,6 +1726,10 @@ async def ib_task(monitor):
             else:
                 monitor.badge = "接続中（データ待ち）"
             while ib.isConnected():
+                if monitor.sub_version != sub_version:
+                    monitor.narrate(
+                        "候補銘柄が変わった。購読を張り替える。")
+                    break
                 await asyncio.sleep(5)
             monitor.badge = "接続なし"
             monitor.narrate("IB Gateway との接続が切れた。再接続を試みる。")
@@ -1446,6 +1761,11 @@ async def ws_handler(websocket):
                 data = json.loads(message)
             except (ValueError, TypeError):
                 continue
+            if data.get("type") == "active" and MONITOR is not None:
+                try:
+                    MONITOR.set_active(int(data.get("index", 0)))
+                except (TypeError, ValueError):
+                    pass
             if data.get("type") == "config" and MONITOR is not None:
                 MONITOR.apply_config(data.get("config", {}))
                 if MONITOR.sim:

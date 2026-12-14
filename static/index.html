@@ -49,6 +49,43 @@
   #connDot.delayed{background:var(--amber);}
   #connDot.off{background:var(--red);}
 
+  /* ── 候補タブ ── */
+  #candidateTabs{display:flex;gap:var(--gap);}
+  .candTab{flex:1;text-align:left;cursor:pointer;font-family:inherit;
+    background:var(--surface);border:2px solid var(--border);
+    border-radius:var(--radius);padding:12px 16px;color:var(--text);
+    transition:border-color .25s,opacity .25s;}
+  .candTab:hover{border-color:var(--faint);}
+  .candTab.active{border-color:var(--amber);background:var(--surface2);}
+  .candTab.broken{opacity:.42;}
+  .candTab .rank{font-size:11px;font-weight:800;letter-spacing:.14em;
+    color:var(--faint);}
+  .candTab.active .rank{color:var(--amber);}
+  .candTab .name{font-size:19px;font-weight:800;margin-top:2px;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .candTab .name .code{color:var(--amber);margin-right:7px;font-size:15px;}
+  .candTab .row{display:flex;align-items:center;gap:10px;margin-top:5px;
+    font-size:14px;color:var(--muted);white-space:nowrap;}
+  .candTab .price{font-size:17px;font-weight:800;color:var(--text);}
+  .candTab .up{color:var(--green);font-weight:700;}
+  .candTab .down{color:var(--red);font-weight:700;}
+  .candTab .stateBadge{margin-left:auto;font-size:12px;font-weight:800;
+    padding:3px 9px;border-radius:999px;border:1px solid var(--border);
+    color:var(--muted);}
+  .candTab .stateBadge.warn{color:var(--amber);border-color:var(--amber);}
+  .candTab .stateBadge.go{color:#04150c;background:var(--green);
+    border-color:var(--green);}
+  .candTab .stateBadge.stop{color:var(--red);border-color:var(--red);}
+  .candTab .dots{display:flex;gap:4px;}
+  .candTab .dots .dot{width:9px;height:9px;border-radius:50%;
+    border:2px solid var(--faint);}
+  .candTab .dots .dot.lit{background:var(--amber);border-color:var(--amber);}
+  .candTab .factor{font-size:12px;color:var(--faint);margin-top:3px;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  @keyframes tabFlash{0%,100%{border-color:var(--border);}
+    50%{border-color:var(--amber);background:#2e2208;}}
+  .candTab.flash{animation:tabFlash 1s ease-in-out infinite;}
+
   /* ── 状態バナー ── */
   #banner{display:flex;align-items:center;gap:24px;padding:16px 20px;
     border:2px solid var(--border);transition:border-color .3s,background .3s;}
@@ -145,10 +182,6 @@
     text-align:right;}
   .kvRow .note .up{color:var(--green);font-weight:700;}
   .kvRow .note .down{color:var(--red);font-weight:700;}
-  #pnlCard.danger{border-color:var(--red);background:#2a1414;}
-  #pnlInput{width:104px;background:var(--surface2);color:var(--text);
-    border:1px solid var(--border);border-radius:8px;padding:5px 9px;
-    font-size:16px;font-family:inherit;font-variant-numeric:tabular-nums;}
   #scenarioBar{display:none;}
   #scenarioBar .pattern{font-size:17px;font-weight:800;color:var(--amber);}
   #scenarioBar .scoreLine{font-size:14px;color:var(--text);margin-top:4px;}
@@ -216,6 +249,8 @@
   </div>
 </header>
 
+<nav id="candidateTabs" aria-label="候補銘柄"></nav>
+
 <section class="card" id="banner">
   <div id="state">接続中…</div>
   <div class="stateMeta">
@@ -271,15 +306,6 @@
       <div class="kvRow" id="futCard"></div>
     </section>
 
-    <section class="card" id="pnlCard">
-      <div class="kvRow" style="padding:0;">
-        <span class="k">本日の損益</span>
-        <input id="pnlInput" type="number" value="0" step="1000">
-        <span style="color:var(--muted);font-size:13px;">円</span>
-        <span class="note" id="pnlNote"></span>
-      </div>
-    </section>
-
     <section class="card" id="scenarioBar"></section>
   </div>
 </div>
@@ -301,6 +327,8 @@
 "use strict";
 const $ = id => document.getElementById(id);
 let lastState = null, lastConfig = null, audioCtx = null;
+let activeIdx = 0, lastPayload = null;
+const seenAlerts = new Set();  // 確認済みアラート（symbol|state）
 
 const FIELDS = [
   ["symbol","メイン銘柄コード","text"],["peerSymbol","同業銘柄コード","text"],
@@ -355,7 +383,8 @@ function renderScenario(d){
     ` ／ CME ${fmtPct(m.cmeGapPct)}</div>` +
     `<div class="scoreLine">` +
     (m.expectedRangeYen ? `想定値幅 ${m.expectedRangeYen}円　` : "") +
-    (scn.sharesGuide ? `株数目安 ${scn.sharesGuide}株` : "") +
+    (scn.sharesGuide ? `株数目安 ${scn.sharesGuide}株　` : "") +
+    (scn.lossLimit ? `損失上限 ${scn.lossLimit.toLocaleString()}円` : "") +
     (d.zoneShifted
       ? `　<span style="color:var(--blue);font-weight:700;">ゾーン調整済み（${d.zoneShift>=0?"+":""}${d.zoneShift}円）</span>`
       : "") + `</div>` +
@@ -523,7 +552,67 @@ function drawChart(d){
   }
 }
 
-function render(d){
+function gateDots(c){
+  const comp = c.composite || {};
+  const gate = (c.state || "").startsWith("②") ? (comp.mirror || {}) : comp;
+  return ["a","b","d"].map(k =>
+    `<span class="dot${gate[k] ? " lit" : ""}"></span>`).join("");
+}
+
+function renderTabs(d){
+  const cands = d.candidates || [d];
+  const nav = $("candidateTabs");
+  nav.style.display = cands.length > 1 ? "flex" : "none";
+  nav.innerHTML = cands.map((c, i) => {
+    const m = c.main || {};
+    const comp = c.composite || {};
+    const gate = (c.state || "").startsWith("②")
+      ? (comp.mirror || {}) : comp;
+    const badgeCls = c.broken ? "stop"
+      : gate.complete && c.alert ? "go"
+      : c.alert || (c.state || "").includes("接近") ? "warn" : "";
+    const flash = i !== activeIdx && c.alert
+      && !seenAlerts.has(m.symbol + "|" + c.state
+                         + "|" + (gate.complete ? "gate" : ""));
+    const chg = m.changePct;
+    return `<button type="button" data-idx="${i}" class="candTab` +
+      `${i === activeIdx ? " active" : ""}${c.broken ? " broken" : ""}` +
+      `${flash ? " flash" : ""}">` +
+      `<div class="rank">候補${i + 1}${i === 0 ? " 主役" : ""}</div>` +
+      `<div class="name"><span class="code">${m.symbol}</span>${m.name || ""}</div>` +
+      `<div class="row"><span class="price">${m.price!=null?fmtYen(m.price):"-"}円</span>` +
+      (chg!=null ? `<span class="${chg>=0?"up":"down"}">${fmtPct(chg)}</span>` : "") +
+      `<span class="dots">${gateDots(c)}</span>` +
+      `<span class="stateBadge ${badgeCls}">${c.state}</span></div>` +
+      (c.factorJa ? `<div class="factor">${c.factorJa}</div>` : "") +
+      `</button>`;
+  }).join("");
+  nav.querySelectorAll(".candTab").forEach(el => {
+    el.onclick = () => {
+      activeIdx = Number(el.dataset.idx);
+      const c = (lastPayload.candidates || [])[activeIdx];
+      if (c) seenAlerts.add(c.main.symbol + "|" + c.state + "|"
+        + (((c.state || "").startsWith("②")
+            ? (c.composite || {}).mirror : c.composite) || {}).complete
+           ? "gate" : "");
+      try{ ws.send(JSON.stringify({type:"active", index:activeIdx})); }
+      catch(e){}
+      if (lastPayload) render(lastPayload);
+    };
+  });
+}
+
+function render(raw){
+  lastPayload = raw;
+  const cands = raw.candidates || [raw];
+  if (activeIdx >= cands.length) activeIdx = 0;
+  renderTabs(raw);
+  // 表示中候補を主ビューに。統括情報（時計・バッジ・先物・全体シナリオ）は
+  // raw 側を残し、銘柄固有フィールドは候補側で上書きする
+  const cand = cands[activeIdx];
+  const d = Object.assign({}, raw, cand,
+    {badge: raw.badge, clock: raw.clock, futures: raw.futures,
+     scenario: cand.scenario || raw.scenario});
   $("state").textContent = d.state;
   $("banner").className = bannerClass(d);
   renderPhaseDots(d.state);
@@ -586,14 +675,14 @@ function render(d){
     : `<span class="k">日経先物</span><span class="v">-</span>` +
       `<span class="note">取得できていません</span>`;
 
-  const pnl = Number($("pnlInput").value || 0);
-  const limit = d.config.lossLimit;
-  $("pnlNote").textContent = `損失上限 ${limit.toLocaleString()}円`;
-  $("pnlCard").className = "card" + (pnl <= limit*0.7 ? " danger" : "");
-
   const log = $("log");
   const nearBottom = log.scrollHeight - log.scrollTop - log.clientHeight < 60;
-  log.innerHTML = d.narration.map(line => {
+  const otherEvents = (raw.keyEvents || [])
+    .filter(ev => ev.symbol !== d.main.symbol)
+    .map(ev => `${ev.time}　🎙 ${ev.text}`);
+  const mergedLog = d.narration.concat(otherEvents)
+    .sort((a, b) => a.slice(0, 8) < b.slice(0, 8) ? -1 : 1);
+  log.innerHTML = mergedLog.map(line => {
     const i = line.indexOf("　");
     const ann = line.includes("🎙");
     const cls = ann ? "announcer" : "plain";
