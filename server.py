@@ -9,7 +9,7 @@
 
 v2: 朝のシナリオ（scenario.json）をGitHubから自動取得し、自己更新と
 答え合わせ記録まで無人で回す。TAKAOはURLを開くだけ。
-判定はルールベースで根拠（シグナル5項目）を画面に開示する。
+判定はルールベースで根拠（数えるシグナル5項目＋先物は参考表示）を画面に開示する。
 最終判断は人間が行う。本アプリは発注しない。
 """
 
@@ -71,6 +71,39 @@ def symbol_name(code, given=None):
     if given:
         return given
     return SYMBOL_NAMES.get(str(code)) if code else None
+
+
+# ── 型ライブラリ（2026-12-14測定、9:00–11:00の2時間窓） ──────────
+# 型は時刻ではなく形で定義する。適合スコアは固定時刻（9:10/20/30）で
+# 区切らず、形の特徴量から毎分再計算する（TAKAO指示: 山と谷は時計に
+# 合わせて来ない）。測定: ~/workspace/stocks/pattern-library-2026-12-14.md
+# 基礎率はギャップ条件付き（測定のギャップ別表）。未分類58.7%が最大勢力で、
+# 「型なし」は失敗ではなく正式な状態として表示する。
+PATTERN_LABELS = {
+    "A": "型A 戻り山", "B": "型B 鏡像", "C": "型C 横ばい",
+    "F": "型F 垂れ流し", "G": "型G V字", "U": "型なし",
+}
+# ギャップ条件付き基礎率（A,B,C,E,F,G,U）。Eは警戒フラグ専用で
+# 適合スコアの分母には入れないため、ここでは参考値として持つだけ。
+PATTERN_PRIORS = {
+    "gap_down": {"A": 0.096, "B": 0.002, "C": 0.066, "F": 0.109,
+                 "G": 0.087, "U": 0.573},
+    "gap_flat": {"A": 0.002, "B": 0.002, "C": 0.098, "F": 0.133,
+                 "G": 0.062, "U": 0.634},
+    "gap_up":   {"A": 0.002, "B": 0.212, "C": 0.082, "F": 0.056,
+                 "G": 0.084, "U": 0.508},
+    "unknown":  {"A": 0.021, "B": 0.056, "C": 0.086, "F": 0.109,
+                 "G": 0.074, "U": 0.587},
+}
+PATTERN_KEYS = ("A", "B", "C", "F", "G", "U")
+
+
+def _sigmoid(x):
+    if x < -30:
+        return 0.0
+    if x > 30:
+        return 1.0
+    return 1.0 / (1.0 + math.exp(-x))
 
 
 DEFAULT_CONFIG = {
@@ -206,6 +239,19 @@ class SymbolState:
             if len(self.chart) > 3000:
                 self.chart = self.chart[-3000:]
 
+    def reference_peak_minute_vol(self, minutes):
+        """出来高ピークアウトの参照ピーク。
+
+        監査（2026-12-14）で、寄り付き直後の1分出来高を当日最大として
+        持ち続けると b がほぼ常時点灯し選別に寄与しないことが分かった。
+        参照窓は「寄り後3分を除く直近15分の、完了した1分足」に限る。
+        現在進行中の分は未完了なので参照に入れない。
+        """
+        cur = int(math.floor(minutes))
+        vals = [v for mi, v in self.minute_vol.items()
+                if 3 <= mi < cur and mi >= cur - 15]
+        return max(vals) if vals else 0.0
+
     def trailing(self, now, seconds=60):
         """直近 seconds 秒の出来高と買い成行比率（出来高加重）。"""
         cutoff = now - datetime.timedelta(seconds=seconds)
@@ -249,6 +295,9 @@ class Engine:
         self.transitions = []
         self.max_signal_lit = 0
         self._base_config = dict(self.config)
+        # 相対ゾーン（寄り付き比%指定）。apply_scenario が設定し、
+        # reset_session では消さない（寄り付きで円水準へ換算する）。
+        self.zones_pct = None
         self.reset_session()
 
     @property
@@ -308,13 +357,17 @@ class Engine:
         self._divergence_narrated = False
         # v2.2 複合サインゲート（選別強化）
         self.composite = {
-            "a": False, "b": False, "d": False, "complete": False,
-            "mirror": {"a": False, "b": False, "d": False,
+            "a": False, "b": False, "d": False, "f": False,
+            "complete": False,
+            "mirror": {"a": False, "b": False, "d": False, "f": False,
                        "complete": False},
         }
         self._composite_narrated = {"peak": False, "valley": False}
         self.composite_peak_time = None
         self.composite_peak_price = None
+        # 約定方向などシグナルの時系列（15秒間隔）。実地監査用に記録へ残す。
+        self.signal_series = []
+        self._last_signal_sample = None
         self.composite_valley_time = None
         self.composite_valley_price = None
         # v3 実況アナウンサー（予測しない。規律維持が仕事）
@@ -323,6 +376,18 @@ class Engine:
         self._ann_last = {}       # category -> datetime
         self._ann_open_done = False
         self._ann_rng = random.Random(20261214)
+        # 相対ゾーンの寄り付き換算済みフラグ
+        self.zones_anchored = False
+        # 型適合スコア（常時更新。固定時刻で区切らない）
+        self.pattern_fit = None
+        self.pattern_series = []  # 毎分の適合スコア履歴（答え合わせ用）
+        self._pat_hist = []       # [(minute, 寄り比%)] 形の系列
+        self._pat_last_minute = None
+        self._pat_prev_top = None
+        self._pat_prev_top_pct = 0.0
+        self._pat_none_dominant = False
+        self._pat_e_warning = False
+        self._pat_top40_armed = True
 
     def narrate(self, text):
         t = self.clock.now().strftime("%H:%M:%S")
@@ -385,8 +450,8 @@ class Engine:
         buy_ratio = aux.get("buy_ratio")
         vel = self._velocity(60)
         comp = self.composite
-        peak_lit = sum(1 for k in ("a", "b", "d") if comp.get(k))
-        valley_lit = sum(1 for k in ("a", "b", "d")
+        peak_lit = sum(1 for k in ("a", "b", "d", "f") if comp.get(k))
+        valley_lit = sum(1 for k in ("a", "b", "d", "f")
                          if comp.get("mirror", {}).get(k))
         in_dip = self.state.startswith("②")
 
@@ -441,8 +506,8 @@ class Engine:
             elif buy_ratio >= 0.60 and vel > 2 and in_dip:
                 self.announce(self._pick([
                     "買いが戻ってきた。底打ちかもしれない。"
-                    f"複合サインは{valley_lit}/3。まだわからない。",
-                    "下げ止まりの気配。でも3条件が揃うまでは"
+                    f"複合サインは{valley_lit}/4。まだわからない。",
+                    "下げ止まりの気配。でも4条件が揃うまでは"
                     "まだ入らない。",
                 ]), "dip_rebound", cooldown=150)
 
@@ -458,7 +523,7 @@ class Engine:
                 "まだわからない。",
                 f"高値{m.high:,.0f}円から{int(secs_high)}秒、"
                 "高値を更新できない。まだわからない。"
-                f"複合サインは{peak_lit}/3。",
+                f"複合サインは{peak_lit}/4。",
             ]), "deceleration", cooldown=180)
 
         # 下げ（複合未成立なら留保）
@@ -467,8 +532,8 @@ class Engine:
                 and self.state in ("①接近", "①確認", "③接近")):
             self.announce(self._pick([
                 f"下がった。でもまだわからない。"
-                f"複合サインは{peak_lit}/3。まだ入らない。",
-                "下げに入ったように見える。でも3条件が揃うまでは"
+                f"複合サインは{peak_lit}/4。まだ入らない。",
+                "下げに入ったように見える。でも4条件が揃うまでは"
                 "まだわからない。",
             ]), "dip_move", cooldown=180)
 
@@ -484,25 +549,25 @@ class Engine:
             if self.futures_available and aux.get("fut_dd") is not None:
                 fut_note = f"先物は高値から−{aux['fut_dd']:.2f}%。"
             gate = valley_lit if in_dip else peak_lit
-            if gate >= 3:
+            if gate >= 4:
                 # 複合成立中は断定可。③局面では利確検討として言う
                 if self.state.startswith("③"):
                     text = (f"{self.state}、{price:,.0f}円。"
-                            "複合サイン3/3。③の利確検討。"
+                            "複合サイン4/4。③の利確検討。"
                             "でも大きく入らないで。")
                 elif in_dip:
                     text = (f"{self.state}、{price:,.0f}円。"
-                            "複合サイン3/3。利確＋買い検討。"
+                            "複合サイン4/4。利確＋買い検討。"
                             "でも大きく入らないで。")
                 else:
                     text = (f"{self.state}、{price:,.0f}円。"
-                            "複合サイン3/3。売り検討。"
+                            "複合サイン4/4。売り検討。"
                             "でも大きく入らないで。")
                 self.announce(text, "heartbeat", cooldown=180)
                 return
             self.announce(self._pick([
                 f"様子見。{self.state}、現在{price:,.0f}円。"
-                f"複合サインは{gate}/3。まだ入らない。",
+                f"複合サインは{gate}/4。まだ入らない。",
                 f"{self.state}、{price:,.0f}円。{peer_note}{fut_note}"
                 "まだわからない。",
             ]), "heartbeat", cooldown=50)
@@ -532,8 +597,52 @@ class Engine:
                     f"{self.display_name}はシナリオ崩れ。{detail}")
 
     def _anchor_zones_to_open(self, price, minutes):
-        """寄り付き実績でゾーンを再錨する（朝の想定との差を吸収）。"""
-        if self._open_anchored or minutes < 0 or self.state == "見送り":
+        """寄り付き実績でゾーンを再錨する（朝の想定との差を吸収）。
+
+        相対ゾーン（zones_pct、寄り付き比%指定）の場合は、最初の約定
+        （寄り付き価格）で円水準へ換算して確定する。絶対ゾーンの場合は
+        従来通り想定寄り付きとの差だけシフトする（上限±2%）。
+        """
+        if minutes < 0 or self.state == "見送り":
+            return
+        if self.zones_pct and not self.zones_anchored:
+            # シナリオ到着が寄り付き後でも、換算基準は当日の寄り付き価格
+            anchor = self.main.open_price or price
+            zp = self.zones_pct
+
+            def lvl(pct):
+                return round(anchor * (1 + pct / 100.0))
+
+            def pair(name):
+                v = zp.get(name)
+                if isinstance(v, (list, tuple)) and len(v) == 2:
+                    return lvl(v[0]), lvl(v[1])
+                return None, None
+
+            self.config["openZone"] = anchor
+            (self.config["peak1Low"],
+             self.config["peak1High"]) = pair("peak1")
+            (self.config["dipLow"],
+             self.config["dipHigh"]) = pair("dip")
+            (self.config["peak2Low"],
+             self.config["peak2High"]) = pair("peak2")
+            if zp.get("stop") is not None:
+                self.config["stopLine"] = lvl(zp["stop"])
+            self._base_config = dict(self.config)
+            self.zones_anchored = True
+            self._open_anchored = True
+            self.narrate(
+                f"寄り付き{anchor:,.0f}円で相対ゾーンを確定した。"
+                f"①{self.config['peak1Low']:,.0f}–"
+                f"{self.config['peak1High']:,.0f}円 "
+                f"②{self.config['dipLow']:,.0f}–"
+                f"{self.config['dipHigh']:,.0f}円 "
+                f"③{self.config['peak2Low']:,.0f}–"
+                f"{self.config['peak2High']:,.0f}円 "
+                f"損切り{self.config['stopLine']:,.0f}円超え。"
+                "水準は寄り付き比%から換算したもの。")
+            return
+        if self._open_anchored:
             return
         if self.scenario is None and minutes < 5:
             return  # シナリオ到着待ち。5分過ぎたら既定ゾーンで再錨する
@@ -610,9 +719,11 @@ class Engine:
             secs_since_high, ref_high = 0, None
         sig_a = bool(ref_high and m.price and m.price < ref_high
                      and secs_since_high >= 180)
-        sig_b = bool(m.peak_minute_vol > 0
-                     and vol60 < 0.55 * m.peak_minute_vol
-                     and self.clock.minutes_since_open() >= 3)
+        minutes = self.clock.minutes_since_open()
+        ref_peak_vol = m.reference_peak_minute_vol(minutes)
+        sig_b = bool(ref_peak_vol > 0
+                     and vol60 < 0.55 * ref_peak_vol
+                     and minutes >= 3)
         sig_c = bool(buy_ratio is not None and buy_ratio < 0.45
                      and vol60 > 0)
         sig_d = bool(m.vwap and m.price and m.price < m.vwap)
@@ -621,25 +732,39 @@ class Engine:
             fut_dd = ((self.futures.high - self.futures.price)
                       / self.futures.high * 100)
         sig_e = bool(fut_dd is not None and fut_dd >= 0.15)
+        # f: 素朴ルール「高値から-0.3%」を明示条件として取り込む。
+        # 適合率の多くは譲り幅で買われていることは監査で明記済み。
+        drawdown_pct = ((ref_high - m.price) / ref_high * 100
+                        if ref_high and m.price else None)
+        sig_f = bool(drawdown_pct is not None and drawdown_pct >= 0.3)
         items = [
             {"key": "a", "label": "高値更新の失敗（3分）", "lit": sig_a,
-             "value": f"{int(secs_since_high)}秒"},
-            {"key": "b", "label": "出来高ピークアウト（ピーク比55%未満）",
-             "lit": sig_b,
-             "value": (f"ピーク比{vol60 / m.peak_minute_vol * 100:.0f}%"
-                       if m.peak_minute_vol else "-")},
+             "counted": True, "value": f"{int(secs_since_high)}秒"},
+            {"key": "b",
+             "label": "出来高ピークアウト（直近15分ピーク比55%未満）",
+             "lit": sig_b, "counted": True,
+             "value": (f"ピーク比{vol60 / ref_peak_vol * 100:.0f}%"
+                       if ref_peak_vol else "参照待ち")},
             {"key": "c", "label": "約定方向が売り優勢（買い比率45%未満）",
-             "lit": sig_c,
+             "lit": sig_c, "counted": True,
              "value": (f"買い比率{buy_ratio * 100:.0f}%"
                        if buy_ratio is not None else "-")},
             {"key": "d", "label": "VWAP割れ", "lit": sig_d,
+             "counted": True,
              "value": f"VWAP {m.vwap:,.0f}円" if m.vwap else "-"},
-            {"key": "e", "label": "先物の垂れ（高値から0.15%以上）",
-             "lit": sig_e,
+            {"key": "f", "label": "高値から−0.3%以上", "lit": sig_f,
+             "counted": True,
+             "value": (f"−{drawdown_pct:.2f}%"
+                       if drawdown_pct is not None else "-")},
+            # e は監査で単独ではランダム以下。表示は残すが数え上げから外す。
+            {"key": "e", "label": "先物の垂れ（参考・数えない）",
+             "lit": sig_e, "counted": False,
              "value": f"{fut_dd:.2f}%" if fut_dd is not None else "先物なし"},
         ]
         return items, {"vol60": vol60, "buy_ratio": buy_ratio,
-                       "secs_since_high": secs_since_high, "fut_dd": fut_dd}
+                       "secs_since_high": secs_since_high, "fut_dd": fut_dd,
+                       "ref_peak_vol": ref_peak_vol,
+                       "drawdown_pct": drawdown_pct}
 
     def mirror_signals(self):
         """②確認用: 売り尽くしの兆候（鏡像ロジック）。"""
@@ -651,18 +776,27 @@ class Engine:
                         if self.phase_low_time is not None else m.low_time)
         secs_since_low = ((now - ref_low_time).total_seconds()
                           if ref_low_time else 0)
+        rebound_pct = ((m.price - ref_low) / ref_low * 100
+                       if ref_low and m.price else None)
         return [
             {"key": "a2", "label": "安値更新の失敗（3分）",
              "lit": bool(ref_low and m.price and m.price > ref_low
                          and secs_since_low >= 180),
-             "value": f"{int(secs_since_low)}秒"},
+             "counted": True, "value": f"{int(secs_since_low)}秒"},
             {"key": "c2", "label": "売り圧力の後退（買い比率50%以上）",
              "lit": bool(buy_ratio is not None and buy_ratio >= 0.50),
+             "counted": True,
              "value": (f"買い比率{buy_ratio * 100:.0f}%"
                        if buy_ratio is not None else "-")},
             {"key": "d2", "label": "VWAP回復",
              "lit": bool(m.vwap and m.price and m.price >= m.vwap),
+             "counted": True,
              "value": f"VWAP {m.vwap:,.0f}円" if m.vwap else "-"},
+            {"key": "f2", "label": "安値から+0.3%以上",
+             "lit": bool(rebound_pct is not None and rebound_pct >= 0.3),
+             "counted": True,
+             "value": (f"+{rebound_pct:.2f}%"
+                       if rebound_pct is not None else "-")},
         ]
 
     def scenario_path_points(self):
@@ -725,7 +859,7 @@ class Engine:
         """ゾーン非依存の山・谷検知。状態機械には干渉しない。"""
         now = self.clock.now()
         m = self.main
-        lit_items = [s for s in sig_items if s["lit"]]
+        lit_items = [s for s in sig_items if s["lit"] and s.get("counted", True)]
         mirror_lit = [s for s in self.mirror_signals() if s["lit"]]
         peak_cond = bool(
             len(lit_items) >= 3 and m.price and m.high
@@ -751,23 +885,268 @@ class Engine:
                 f"シグナル{len(items)}個（{names}）。"
                 "ゾーン到達を待たず実測で判断を。")
 
-    def _composite_gate(self, sig_items):
-        """複合サイン: ①側 a∧b∧d、②側（鏡像）a2∧c2∧d2。
+    # ── 型適合スコア（常時更新） ──────────────────────────────
+    # 複数の型で待って、最も適合する型を当てる。ただし未分類58.7%が
+    # 最大勢力であり、9:10判別は単一ラベルでは多数派予測に勝てない
+    # （2026-12-14測定）。適合%は順位付けであって断定ではない。
+    # 効く特徴量は寄り比リターン・高値からの下落・安値からの戻しの3つで、
+    # 時刻位置・VWAP・出来高代理はほぼ効かなかった。よってスコアは
+    # 形の特徴量だけで組み、固定時刻の区切りは持たない。毎分再計算し、
+    # 実況は「形が変わったとき」だけ出す。
+    def _pattern_features(self, minutes):
+        m = self.main
+        if not m.open_price or not m.price:
+            return None
+        open_p = m.open_price
+        prev = (self.scenario or {}).get("prev_close")
+        gap = (open_p / prev - 1) * 100 if prev else None
+        ret = (m.price / open_p - 1) * 100          # 寄り比リターン
+        hi_ret = (m.high / open_p - 1) * 100 if m.high else ret
+        lo_ret = (m.low / open_p - 1) * 100 if m.low else ret
+        dd = (m.high - m.price) / m.high * 100 if m.high else 0.0
+        rb = (m.price - m.low) / m.low * 100 if m.low else 0.0
+        rng = hi_ret - lo_ret
+        # 形の系列（毎分の寄り比）から山→押し→二山目の進行度を取る
+        hist = [r for _mi, r in self._pat_hist] + [ret]
+        dip_depth = second_rise = 0.0
+        rebound = pullback = second_rise_a = 0.0
+        if len(hist) >= 3:
+            i_max = max(range(len(hist)), key=lambda i: hist[i])
+            after_max = hist[i_max:]
+            trough = min(after_max)
+            dip_depth = hist[i_max] - trough
+            second_rise = ret - trough if trough < hist[i_max] else 0.0
+            i_min = min(range(len(hist)), key=lambda i: hist[i])
+            after_min = hist[i_min:]
+            peak = max(after_min)
+            rebound = peak - hist[i_min]
+            i_peak = i_min + after_min.index(peak)
+            trough2 = min(hist[i_peak:])
+            pullback = peak - trough2
+            second_rise_a = ret - trough2 if trough2 < peak else 0.0
+        return {"gap": gap, "ret": ret, "hi_ret": hi_ret,
+                "lo_ret": lo_ret, "dd": dd, "rb": rb, "rng": rng,
+                "dip_depth": dip_depth, "second_rise": second_rise,
+                "rebound": rebound, "pullback": pullback,
+                "second_rise_a": second_rise_a, "minutes": minutes}
 
-        バックテストで「5項目中3個」の①確認が候補日の96-97%で
-        発生し選別が効いていなかったため、高値更新の失敗・
-        出来高ピークアウト・VWAP割れの3条件同時成立を
-        「入ってよい」ゲートとして分離する。
+    def _pattern_scores(self, f):
+        """基礎率（事前確率）＋形の証拠（対数オッズ加算）→ softmax。
+
+        重みは測定の型定義の閾値（0.2/0.4/0.5/0.8/1.0%）を中心に
+        シグモイドで滑らかにした透明なルール。学習モデルではない。
+        表示%は較正のため基礎率へ15%縮小する（測定: トップ確率0.7以上
+        でも的中63%。生確率をそのまま出すと精度の錯覚を作る）。
+        """
+        gap = f["gap"]
+        if gap is None:
+            priors = PATTERN_PRIORS["unknown"]
+        elif gap <= -0.3:
+            priors = PATTERN_PRIORS["gap_down"]
+        elif gap >= 0.3:
+            priors = PATTERN_PRIORS["gap_up"]
+        else:
+            priors = PATTERN_PRIORS["gap_flat"]
+        s = _sigmoid
+        adj = {}
+        # 型A 戻り山: 安値→戻し→押し→二山目。戻しの証拠は安値が
+        # 実際に深かった場合だけ数える（ゲート）。V字化で減点
+        gate_a = s((-f["lo_ret"] - 0.2) / 0.25)
+        adj["A"] = (1.5 * gate_a
+                    + gate_a * (1.5 * s((f["rebound"] - 0.5) / 0.25)
+                                + 1.3 * s((f["second_rise_a"] - 0.4)
+                                           / 0.25))
+                    - 1.0 * s((f["ret"] - 0.2) / 0.25))
+        # 型B 鏡像: 山→押し→二山目。押しの証拠は山が実際に立った
+        # 場合だけ数える。垂れ流し化（高値から−1%）で強く減点
+        gate_b = s((f["hi_ret"] - 0.2) / 0.25)
+        adj["B"] = (1.5 * gate_b
+                    + gate_b * (1.5 * s((f["dip_depth"] - 0.5) / 0.25)
+                                + 1.3 * s((f["second_rise"] - 0.4)
+                                           / 0.25))
+                    - 1.8 * s((f["dd"] - 1.0) / 0.3))
+        # 型C 横ばい: レンジ1%を超えたら定義上消滅。時間経過で証拠が強まる
+        if f["rng"] >= 1.0:
+            adj["C"] = -6.0
+        else:
+            adj["C"] = (1.8 * min(1.0, f["minutes"] / 45.0)
+                        * s((1.0 - f["rng"]) / 0.3)
+                        + 0.8 * s((0.5 - abs(f["ret"])) / 0.25)
+                        - 1.5 * s((f["rng"] - 0.7) / 0.2))
+        # 型F 垂れ流し: 山→−1%以上垂れて寄り割れ、二山目が弱い
+        adj["F"] = (1.2 * s((f["hi_ret"] - 0.3) / 0.25)
+                    + 1.6 * s((f["dd"] - 1.0) / 0.3)
+                    + 1.2 * s((-f["ret"] - 0.3) / 0.25)
+                    - 1.3 * s((f["second_rise"] - 0.4) / 0.25))
+        # 型G V字: −0.8%以下へ急落→寄り回復、戻し1.2%以上。
+        # 回復の証拠は急落が実際にあった場合だけ数える（ゲート。
+        # ギャップアップの上昇をV字と誤認しないため）
+        gate_g = s((-f["lo_ret"] - 0.5) / 0.3)
+        adj["G"] = (1.6 * s((-f["lo_ret"] - 0.8) / 0.3)
+                    + gate_g * (1.6 * s((f["ret"] - 0.2) / 0.25)
+                                + 1.0 * s((f["rb"] - 1.2) / 0.4)))
+        # 型なし: 寄り付き直後は形が定まらない分を上乗せし、時間で減衰
+        adj["U"] = 0.6 * math.exp(-max(f["minutes"], 0) / 30.0)
+        # 証拠の合計が過信にならないよう温度0.7で割り引く
+        # （測定: トップ確率0.7以上でも的中63%）
+        logits = {k: math.log(priors[k]) + 0.7 * adj[k]
+                  for k in PATTERN_KEYS}
+        mx = max(logits.values())
+        exps = {k: math.exp(v - mx) for k, v in logits.items()}
+        total = sum(exps.values())
+        probs = {}
+        for k in PATTERN_KEYS:
+            p = exps[k] / total
+            probs[k] = 0.85 * p + 0.15 * priors[k]  # 較正縮小
+        norm = sum(probs.values())
+        return {k: v / norm for k, v in probs.items()}
+
+    def _trend_warning(self, f):
+        """型E（トレンド日）は判別不能（AUC 0.52）のため型にせず、
+        「売り向かわない」警戒フラグとしてだけ出す。"""
+        ret, rng = f["ret"], max(f["rng"], 0.01)
+        efficiency = min(1.0, abs(ret) / rng)
+        near_extreme = f["dd"] if ret > 0 else f["rb"]
+        score = (_sigmoid((abs(ret) - 1.0) / 0.4)
+                 * _sigmoid((0.3 - near_extreme) / 0.15)
+                 * _sigmoid((efficiency - 0.3) / 0.15))
+        gap = f["gap"]
+        if gap is not None and abs(gap) >= 0.3 \
+                and (gap > 0) != (ret > 0):
+            score *= 0.3  # ギャップと方向が矛盾する場合は警戒を弱める
+        # 寄り付き直後のスパイクは型Bの山そのもので、トレンドとは
+        # 言えない。形が続いて初めて警戒にする（時刻の区切りではなく
+        # 「続いた」という持続の条件）
+        if f["minutes"] < 8:
+            score *= 0.4
+        return score
+
+    def _pattern_tick(self, minutes):
+        """毎分、型適合スコアを再計算する。実況は形の変化イベントのみ。"""
+        if minutes < 0 or minutes > 120 or not self.main.price:
+            return
+        minute_floor = int(math.floor(minutes))
+        if minute_floor == self._pat_last_minute:
+            return
+        self._pat_last_minute = minute_floor
+        f = self._pattern_features(minutes)
+        if f is None:
+            return
+        self._pat_hist.append((minute_floor, f["ret"]))
+        probs = self._pattern_scores(f)
+        ranked = sorted(
+            ((k, probs[k]) for k in PATTERN_KEYS if k != "U"),
+            key=lambda kv: -kv[1])
+        top_key, top_p = ranked[0]
+        none_p = probs["U"]
+        e_score = self._trend_warning(f)
+        # 警戒フラグはヒステリシス付き（点滅防止）
+        e_warn = e_score > (0.3 if self._pat_e_warning else 0.5)
+        self.pattern_fit = {
+            "scores": {k: round(probs[k] * 100, 1)
+                       for k in PATTERN_KEYS},
+            "top": [{"key": k, "label": PATTERN_LABELS[k],
+                     "pct": round(p * 100)} for k, p in ranked[:2]],
+            "nonePct": round(none_p * 100),
+            "eWarning": bool(e_warn),
+            "eDirection": "up" if f["ret"] > 0 else "down",
+            "eScore": round(e_score, 2),
+            "features": {k: (round(v, 2) if isinstance(v, float)
+                             else v)
+                         for k, v in f.items()},
+            "minute": minute_floor,
+        }
+        self.pattern_series.append({
+            "minute": minute_floor,
+            "top": top_key, "top_pct": round(top_p * 100, 1),
+            "none_pct": round(none_p * 100, 1),
+            "e_warning": bool(e_warn),
+            "scores": self.pattern_fit["scores"],
+        })
+        self._pattern_events(top_key, top_p, none_p, e_warn, minutes)
+
+    def _pattern_events(self, top_key, top_p, none_p, e_warn, minutes):
+        """形の変化イベントだけ実況する。時刻では区切らない。
+
+        適合%を必ず添え、断定しない。40%未満では型名を主語にしない
+        （測定: トップ40%未満は「型はまだ定まらない」が正直な表示）。
+        """
+        if minutes < 2 or self.state in ("見送り", "終了"):
+            self._pat_prev_top = top_key
+            self._pat_prev_top_pct = top_p
+            self._pat_none_dominant = none_p >= 0.5
+            self._pat_e_warning = e_warn
+            return
+        label = PATTERN_LABELS[top_key]
+        top_pct = round(top_p * 100)
+        none_pct = round(none_p * 100)
+        active = self.is_active_fn()
+        # トレンド警戒（型E）の点灯。方向で言い方を変える
+        if e_warn and not self._pat_e_warning:
+            direction = (self.pattern_fit or {}).get("eDirection")
+            against = "売り向かわない" if direction == "up" \
+                else "買い向かわない"
+            text = (f"警戒。トレンド型の気配がある。{against}。"
+                    "型の判別は参考値で、断定はできない。")
+            if active:
+                self.announce(text, "pattern_e_warn", cooldown=300)
+            else:
+                self._key_event("pattern_e_warn",
+                                f"{self.display_name}で{text}")
+        # トップ型が40%を超えた（型が定まってきたかもしれない）。
+        # 35%を割るまで再発火しない（境界での点滅防止）
+        if top_p < 0.35:
+            self._pat_top40_armed = True
+        if top_p >= 0.40 and self._pat_top40_armed:
+            self._pat_top40_armed = False
+            text = (f"{label}の適合が40%を超えた（{top_pct}%、"
+                    f"型なし{none_pct}%）。型が定まってきたかもしれない。"
+                    "でも適合%は順位付けで、断定はできない。")
+            if active:
+                self.announce(text, "pattern_top40", cooldown=300)
+            else:
+                self._key_event("pattern_top40",
+                                f"{self.display_name}で{text}")
+        # トップ型の入れ替わり（25%以上で意味を持つときだけ）
+        elif (self._pat_prev_top is not None
+              and top_key != self._pat_prev_top and top_p >= 0.25
+              and active):
+            self.announce(
+                f"型の適合が入れ替わった。今は{label}が{top_pct}%、"
+                f"型なし{none_pct}%。"
+                + ("まだ断定はできない。" if top_p < 0.40
+                   else "でも断定はできない。"),
+                "pattern_change", cooldown=180)
+        # 型なしが優勢になった
+        if none_p >= 0.5 and not self._pat_none_dominant and active:
+            self.announce(
+                f"型なしが優勢（{none_pct}%）。型はまだ定まらない。"
+                "無理に当てはめない。見送り寄りで様子を見る。",
+                "pattern_none", cooldown=300)
+        self._pat_prev_top = top_key
+        self._pat_prev_top_pct = top_p
+        self._pat_none_dominant = none_p >= 0.5
+        self._pat_e_warning = e_warn
+
+    def _composite_gate(self, sig_items):
+        """複合サイン: ①側 a∧b∧d∧f、②側（鏡像）a2∧c2∧d2∧f2。
+
+        バックテストで「3個点灯」の①確認が候補日の96-97%で
+        発生し選別が効いていなかったため、同時成立を
+        「入ってよい」ゲートとして分離する。2026-12-14監査を受け、
+        b の参照窓を直近15分に直し、f（高値から−0.3%）を明示条件に
+        加えた4条件にした。先物の垂れ e は数え上げから外した。
         """
         lit = {s["key"]: bool(s["lit"]) for s in sig_items}
         mirror = {s["key"]: bool(s["lit"])
                   for s in self.mirror_signals()}
         peak = {"a": lit.get("a", False), "b": lit.get("b", False),
-                "d": lit.get("d", False)}
+                "d": lit.get("d", False), "f": lit.get("f", False)}
         peak["complete"] = all(peak.values())
         valley = {"a": mirror.get("a2", False),
                   "b": mirror.get("c2", False),
-                  "d": mirror.get("d2", False)}
+                  "d": mirror.get("d2", False),
+                  "f": mirror.get("f2", False)}
         valley["complete"] = all(valley.values())
         self.composite = dict(peak, mirror=valley)
         return self.composite
@@ -782,7 +1161,7 @@ class Engine:
             self.composite_peak_price = self.main.price
             self.narrate(
                 "複合サイン成立。高値更新の失敗、出来高ピークアウト、"
-                "VWAP割れが揃った。売り検討。")
+                "VWAP割れ、高値から−0.3%が揃った。売り検討。")
             self._key_event(
                 "composite_peak",
                 f"{self.display_name}で複合サイン成立。売り検討。"
@@ -790,7 +1169,7 @@ class Engine:
             self.announce(self._pick([
                 "転換した。下げに入った。売りシグナル点灯。"
                 "でも大きく入らないで。",
-                "3条件が揃った。ここが売り検討の場面。"
+                "4条件が揃った。ここが売り検討の場面。"
                 "でも大きく入らないで。",
             ]), "composite_peak")
         if (self.state in ("②接近", "②確認")
@@ -801,13 +1180,13 @@ class Engine:
             self.composite_valley_price = self.main.price
             self.narrate(
                 "複合サイン成立。安値更新の失敗、売り圧力の後退、"
-                "VWAP回復が揃った。利確＋買い検討。")
+                "VWAP回復、安値から+0.3%が揃った。利確＋買い検討。")
             self._key_event(
                 "composite_valley",
                 f"{self.display_name}で複合サイン成立（押し目）。"
                 "利確＋買い検討。でも大きく入らないで。")
             self.announce(self._pick([
-                "底打ちの3条件が揃った。利確＋買い検討の場面。"
+                "底打ちの4条件が揃った。利確＋買い検討の場面。"
                 "でも大きく入らないで。",
                 "売り尽くしが確認できた。ここが買い検討。"
                 "でも大きく入らないで。",
@@ -818,19 +1197,23 @@ class Engine:
         m = self.main
         minutes = self.clock.minutes_since_open()
         sig_items, aux = self.signals()
-        lit = sum(1 for s in sig_items if s["lit"])
+        # 先物の垂れ e は参考表示のみで数えない（2026-12-14監査）
+        lit = sum(1 for s in sig_items
+                  if s["lit"] and s.get("counted", True))
         if lit > self.max_signal_lit:
             self.max_signal_lit = lit
         price = m.price
         self._composite_gate(sig_items)
+        self._pattern_tick(minutes)
+        self._sample_signal_series(sig_items, aux, minutes)
         self._update_divergence(minutes)
         if price is None or self.state in ("シナリオ崩れ", "終了", "見送り"):
             self.mountain = {"peak": False, "valley": False}
             return sig_items, aux
         if (self.state in ("待機", "①接近", "①確認")
                 and price > cfg["stopLine"]
-                and m.peak_minute_vol > 0
-                and aux["vol60"] > 0.5 * m.peak_minute_vol):
+                and aux["ref_peak_vol"] > 0
+                and aux["vol60"] > 0.5 * aux["ref_peak_vol"]):
             self.set_state(
                 "シナリオ崩れ",
                 f"{cfg['stopLine']}円を出来高を伴って突破。"
@@ -848,7 +1231,7 @@ class Engine:
         elif self.state == "①接近":
             if lit != self._last_signal_count:
                 self._last_signal_count = lit
-                self.narrate(f"転換シグナル {lit}/5 点灯。")
+                self.narrate(f"転換シグナル {lit}/5 点灯（先物は参考）。")
             if lit >= 3:
                 self.peak1_actual = m.high
                 self.peak1_time = m.high_time
@@ -862,14 +1245,14 @@ class Engine:
                     detail = (
                         "①確認（弱）。複合サインは未成立。まだ入らない。"
                         f"高値{m.high:,.0f}円から転換シグナル{lit}個だが、"
-                        "高値更新の失敗・出来高ピークアウト・VWAP割れの"
-                        "3条件が揃うまで待つ。"
+                        "高値更新の失敗・出来高ピークアウト・VWAP割れ・"
+                        "高値から−0.3%の4条件が揃うまで待つ。"
                         f"損切りは{cfg['stopLine']}円超え。")
                 self.set_state("①確認", detail)
                 if not self.composite["complete"]:
                     self.announce(
                         "①確認（弱）。まだ入らない。"
-                        "3条件が揃うまで待つ。", "weak_peak")
+                        "4条件が揃うまで待つ。", "weak_peak")
         elif self.state == "①確認":
             if price <= cfg["dipHigh"] + 10:
                 self.phase_low = price
@@ -895,13 +1278,13 @@ class Engine:
                         "②確認（弱）。複合サインは未成立。まだ入らない。"
                         f"安値{(self.phase_low or m.low):,.0f}円、"
                         f"売り尽くしシグナル{mlit}個だが、"
-                        "安値更新の失敗・売り圧力の後退・VWAP回復の"
-                        "3条件が揃うまで待つ。")
+                        "安値更新の失敗・売り圧力の後退・VWAP回復・"
+                        "安値から+0.3%の4条件が揃うまで待つ。")
                 self.set_state("②確認", detail)
                 if not self.composite["mirror"]["complete"]:
                     self.announce(
                         "②確認（弱）。まだ入らない。"
-                        "3条件が揃うまで待つ。", "weak_valley")
+                        "4条件が揃うまで待つ。", "weak_valley")
             elif minutes > cfg["peak2ByMin"] + 15:
                 self.set_state("シナリオ崩れ",
                                "押し目が深すぎる／長すぎる。③想定を外れた。")
@@ -919,7 +1302,7 @@ class Engine:
         elif self.state == "③接近":
             if lit != self._last_signal_count:
                 self._last_signal_count = lit
-                self.narrate(f"転換シグナル {lit}/5 点灯。")
+                self.narrate(f"転換シグナル {lit}/5 点灯（先物は参考）。")
             if price >= cfg["peak2Low"] and lit >= 3:
                 self.peak2_actual = self.phase_high
                 self.peak2_time = self.phase_high_time
@@ -941,6 +1324,46 @@ class Engine:
         else:
             self.mountain = {"peak": False, "valley": False}
         return sig_items, aux
+
+    def _sample_signal_series(self, sig_items, aux, minutes):
+        """約定方向を含むシグナル時系列を15秒間隔で記録する。
+
+        約定方向 c は歴史データで再構成できず未検証のため、
+        実地の記録を貯めて後から監査できるようにする。
+        """
+        if self.main.price is None or minutes < 0 or minutes > 95:
+            return
+        now = self.clock.now()
+        if (self._last_signal_sample is not None
+                and (now - self._last_signal_sample).total_seconds() < 15):
+            return
+        self._last_signal_sample = now
+        buy_ratio = aux.get("buy_ratio")
+        self.signal_series.append({
+            "time": now.isoformat(),
+            "minutes": round(minutes, 2),
+            "state": self.state,
+            "price": self.main.price,
+            "high": self.main.high,
+            "low": self.main.low,
+            "vwap": round(self.main.vwap, 1) if self.main.vwap else None,
+            "buy_ratio": (round(buy_ratio, 4)
+                          if buy_ratio is not None else None),
+            "vol60": aux.get("vol60"),
+            "ref_peak_vol": aux.get("ref_peak_vol"),
+            "drawdown_pct": (round(aux["drawdown_pct"], 3)
+                             if aux.get("drawdown_pct") is not None
+                             else None),
+            "fut_dd": (round(aux["fut_dd"], 3)
+                       if aux.get("fut_dd") is not None else None),
+            "signals": {s["key"]: bool(s["lit"]) for s in sig_items},
+            "mirror_signals": {s["key"]: bool(s["lit"])
+                               for s in self.mirror_signals()},
+            "composite": dict(self.composite),
+            "pattern_top": (self.pattern_fit or {}).get("top"),
+            "pattern_none_pct": (self.pattern_fit or {}).get("nonePct"),
+            "pattern_e_warning": (self.pattern_fit or {}).get("eWarning"),
+        })
 
     def candidate_payload(self, active=True):
         sig_items, aux = self.evaluate()
@@ -986,7 +1409,8 @@ class Engine:
                 "buyRatio": (round(aux["buy_ratio"] * 100)
                              if aux["buy_ratio"] is not None else None),
                 "vol60": aux["vol60"],
-                "peakMinuteVol": m.peak_minute_vol,
+                "peakMinuteVol": aux["ref_peak_vol"],
+                "refPeakMinuteVol": aux["ref_peak_vol"],
                 "secsSinceHigh": int(aux["secs_since_high"]),
             },
             "peer": {
@@ -1027,15 +1451,27 @@ class Engine:
             "scenario": scenario_summary(self.scenario),
             "zoneShift": self.zone_shift,
             "zoneShifted": self.zone_shifted,
+            "zonesPct": self.zones_pct,
+            "zonesRelative": bool(self.zones_pct),
+            "zonesAnchored": self.zones_anchored,
+            "patternFit": self.pattern_fit,
             "mountain": self.mountain,
             "divergence": self.divergence,
             "composite": self.composite,
         }
 
     def apply_scenario(self, scn):
-        """朝のシナリオを取り込んで設定へ反映する。"""
+        """朝のシナリオを取り込んで設定へ反映する。
+
+        ゾーンは2形式: 絶対水準 zones（円）と相対 zones_pct（寄り付き比%）。
+        zones_pct があればそちらを優先し、寄り付き確定時に円水準へ
+        換算する（ギャップの読みが外れても山の位置関係が保たれる）。
+        寄り付き前の表示用に、想定寄り付きで暫定換算しておく。
+        """
         self.scenario = scn
-        z = scn.get("zones", {})
+        z = scn.get("zones", {}) or {}
+        zp = scn.get("zones_pct")
+        self.zones_pct = zp if isinstance(zp, dict) and zp else None
         tw = scn.get("time_windows", {})
         def zone(name):
             v = z.get(name)
@@ -1061,6 +1497,33 @@ class Engine:
         for k, v in updates.items():
             if v is not None and k in self.config:
                 self.config[k] = v
+        if self.zones_pct:
+            # 暫定換算の基準: 想定寄り付き > 前日終値×(1+想定ギャップ%)
+            # > 前日終値。確定換算は寄り付き実績で上書きする。
+            prev = scn.get("prev_close")
+            base = z.get("open")
+            if not base and prev:
+                base = prev * (1 + self.zones_pct.get(
+                    "open_gap_pct", 0) / 100.0)
+            base = base or self.config["openZone"]
+            self.config["openZone"] = round(base)
+
+            def prov(name):
+                v = self.zones_pct.get(name)
+                if isinstance(v, (list, tuple)) and len(v) == 2:
+                    return (round(base * (1 + v[0] / 100.0)),
+                            round(base * (1 + v[1] / 100.0)))
+                return None, None
+
+            (self.config["peak1Low"],
+             self.config["peak1High"]) = prov("peak1")
+            (self.config["dipLow"],
+             self.config["dipHigh"]) = prov("dip")
+            (self.config["peak2Low"],
+             self.config["peak2High"]) = prov("peak2")
+            if self.zones_pct.get("stop") is not None:
+                self.config["stopLine"] = round(
+                    base * (1 + self.zones_pct["stop"] / 100.0))
         self._base_config = dict(self.config)
         self.reset_session()
         mat = scn.get("material", {})
@@ -1071,15 +1534,33 @@ class Engine:
                 f"（材料スコア{mat.get('score', '-')}）。"
                 f"{mat.get('summary_ja', '')}")
         else:
+            if self.zones_pct:
+                zp = self.zones_pct
+
+                def pct_pair(name):
+                    v = zp.get(name)
+                    if isinstance(v, (list, tuple)) and len(v) == 2:
+                        return f"{v[0]:+.1f}〜{v[1]:+.1f}%"
+                    return "-"
+
+                zone_text = (
+                    f"ゾーンは寄り付き比%指定 "
+                    f"①{pct_pair('peak1')} ②{pct_pair('dip')} "
+                    f"③{pct_pair('peak2')} "
+                    f"損切り{zp.get('stop', 0):+.1f}%超え。"
+                    "寄り付き確定後に円水準へ換算する。")
+            else:
+                zone_text = (
+                    f"①{self.config['peak1Low']}–{self.config['peak1High']}円 "
+                    f"②{self.config['dipLow']}–{self.config['dipHigh']}円 "
+                    f"③{self.config['peak2Low']}–{self.config['peak2High']}円 "
+                    f"損切り{self.config['stopLine']}円超え")
             self.narrate(
                 f"本日のシナリオを取り込んだ：{scn.get('judgement', '')} "
                 f"{scn.get('pattern_label', '')} "
                 f"{self.config['symbol']}"
                 f"{symbol_name(self.config['symbol'], scn.get('symbol_name')) or ''} "
-                f"①{self.config['peak1Low']}–{self.config['peak1High']}円 "
-                f"②{self.config['dipLow']}–{self.config['dipHigh']}円 "
-                f"③{self.config['peak2Low']}–{self.config['peak2High']}円 "
-                f"損切り{self.config['stopLine']}円超え"
+                f"{zone_text}"
                 f"（材料スコア{mat.get('score', '-')}）。")
             if scn.get("invalidation_ja"):
                 self.narrate(f"無効化条件：{scn['invalidation_ja']}")
@@ -1117,6 +1598,11 @@ class Engine:
                 "peak2": lag(self.confirm3_time, self.peak2_time),
             },
             "max_signal_lit": self.max_signal_lit,
+            "signal_series": self.signal_series,
+            "pattern_series": self.pattern_series,
+            "pattern_fit_final": self.pattern_fit,
+            "zones_pct": self.zones_pct,
+            "zones_anchored": self.zones_anchored,
             "zone_shift": self.zone_shift,
             "composite": {
                 "peak": {"time": iso(self.composite_peak_time),
@@ -1138,6 +1624,8 @@ class Engine:
         for k, v in new_cfg.items():
             if k in self.config and v is not None:
                 self.config[k] = v
+        # 手動設定は絶対水準。相対ゾーンの換算で上書きしない
+        self.zones_pct = None
         self._base_config = dict(self.config)
         self.reset_session()
         self.narration = []
@@ -1159,6 +1647,7 @@ def candidate_scenarios(scn):
             "peer_name": scn.get("peer_name"),
             "pattern": scn.get("pattern"),
             "zones": scn.get("zones"),
+            "zones_pct": scn.get("zones_pct"),
             "shares_guide": scn.get("shares_guide"),
             "invalidation_ja": scn.get("invalidation_ja"),
             "notes_ja": scn.get("narration_notes_ja"),
@@ -1184,6 +1673,9 @@ def candidate_scenarios(scn):
             "peer_symbol": cand.get("peer") or cand.get("peer_symbol"),
             "peer_name": cand.get("peer_name"),
             "zones": cand.get("zones") or {},
+            # 相対ゾーンは候補ごとの指定のみ（トップレベル継承は
+            # 従来形式の合成候補が zones_pct を持つ場合に限る）
+            "zones_pct": cand.get("zones_pct"),
             "shares_guide": cand.get("shares_guide"),
             "invalidation_ja": cand.get("invalidation_ja"),
             "narration_notes_ja": cand.get("notes_ja")

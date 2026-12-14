@@ -132,6 +132,30 @@
   #compositeStrip.valley.complete{border-color:var(--green);background:#0e2417;}
   #compositeStrip.valley.complete #compositeVerdict{color:var(--green);}
 
+  /* ── 型の適合（常時更新。適合%は順位付けで断定ではない） ── */
+  #patternStrip{display:flex;align-items:center;gap:16px;flex-wrap:wrap;
+    padding:12px 20px;}
+  #patternStrip .fitLabel{line-height:1.5;}
+  #patternChips{display:flex;gap:10px;flex-wrap:wrap;align-items:center;}
+  .patChip{display:flex;align-items:center;gap:9px;padding:7px 13px;
+    border:1px solid var(--border);border-radius:999px;background:var(--surface2);
+    font-size:15px;font-weight:700;color:var(--muted);white-space:nowrap;}
+  .patChip .pct{font-size:19px;font-weight:800;color:var(--text);}
+  .patChip .bar{width:64px;height:7px;border-radius:4px;background:#2a2f3a;
+    overflow:hidden;}
+  .patChip .bar i{display:block;height:100%;background:var(--blue);
+    border-radius:4px;transition:width .6s;}
+  .patChip.top{border-color:var(--blue);color:var(--text);}
+  .patChip.none .bar i{background:var(--faint);}
+  .patChip.none.dominant{border-color:var(--faint);color:var(--text);}
+  #patternVerdict{margin-left:auto;font-size:16px;font-weight:800;
+    color:var(--muted);white-space:nowrap;}
+  #patternVerdict.settled{color:var(--blue);}
+  #eWarnBadge{display:none;padding:7px 13px;border-radius:999px;
+    border:2px solid var(--red);color:var(--red);background:#2a1414;
+    font-size:14px;font-weight:800;white-space:nowrap;}
+  #eWarnBadge.on{display:inline-block;}
+
   /* ── 実況字幕 ── */
   #announcerBar{display:flex;align-items:center;gap:16px;padding:14px 20px;
     background:#14171d;min-height:76px;}
@@ -260,9 +284,16 @@
 </section>
 
 <section class="card" id="compositeStrip">
-  <div class="gateLabel label">複合サイン<br>3条件同時</div>
+  <div class="gateLabel label">複合サイン<br>4条件同時</div>
   <div id="compositeConds"></div>
   <div id="compositeVerdict">複合サイン未成立 ― まだ入らない</div>
+</section>
+
+<section class="card" id="patternStrip">
+  <div class="fitLabel label">型の適合<br>常時更新</div>
+  <div id="patternChips"><span class="patChip">寄り付き待ち</span></div>
+  <span id="eWarnBadge">警戒 トレンド型 ― 売り向かわない</span>
+  <div id="patternVerdict">型はまだ定まらない</div>
 </section>
 
 <section class="card" id="announcerBar">
@@ -385,7 +416,13 @@ function renderScenario(d){
     (m.expectedRangeYen ? `想定値幅 ${m.expectedRangeYen}円　` : "") +
     (scn.sharesGuide ? `株数目安 ${scn.sharesGuide}株　` : "") +
     (scn.lossLimit ? `損失上限 ${scn.lossLimit.toLocaleString()}円` : "") +
-    (d.zoneShifted
+    (d.zonesRelative
+      ? `　<span style="color:var(--blue);font-weight:700;">` +
+        (d.zonesAnchored
+          ? `相対ゾーン確定済み ①${fmtYen(d.config.peak1Low)}–${fmtYen(d.config.peak1High)}円`
+          : "ゾーンは寄り付き比%指定（寄り付きで円水準を確定）") +
+        `</span>`
+      : d.zoneShifted
       ? `　<span style="color:var(--blue);font-weight:700;">ゾーン調整済み（${d.zoneShift>=0?"+":""}${d.zoneShift}円）</span>`
       : "") + `</div>` +
     (m.summaryJa ? `<div class="summary">${m.summaryJa}</div>` : "") +
@@ -555,7 +592,7 @@ function drawChart(d){
 function gateDots(c){
   const comp = c.composite || {};
   const gate = (c.state || "").startsWith("②") ? (comp.mirror || {}) : comp;
-  return ["a","b","d"].map(k =>
+  return ["a","b","d","f"].map(k =>
     `<span class="dot${gate[k] ? " lit" : ""}"></span>`).join("");
 }
 
@@ -600,6 +637,40 @@ function renderTabs(d){
       if (lastPayload) render(lastPayload);
     };
   });
+}
+
+/* 型の適合: 上位2型＋型なし。適合%は順位付けであって断定ではない。
+   トップ40%未満では「型はまだ定まらない」と正直に言う。 */
+function renderPattern(d){
+  const pf = d.patternFit;
+  const chips = $("patternChips"), verdict = $("patternVerdict");
+  $("eWarnBadge").className = pf && pf.eWarning ? "on" : "";
+  if (pf && pf.eWarning)
+    $("eWarnBadge").textContent = "警戒 トレンド型 ― " +
+      (pf.eDirection === "down" ? "買い向かわない" : "売り向かわない");
+  if (!pf || !pf.top || !pf.top.length){
+    chips.innerHTML = `<span class="patChip">寄り付き待ち</span>`;
+    verdict.textContent = "型はまだ定まらない";
+    verdict.className = "";
+    return;
+  }
+  const chip = (label, pct, cls) =>
+    `<span class="patChip ${cls}">${label} <span class="pct">${pct}%</span>` +
+    `<span class="bar"><i style="width:${Math.min(100,pct)}%"></i></span></span>`;
+  chips.innerHTML =
+    pf.top.map((t,i) => chip(t.label, t.pct, i===0 ? "top" : "")).join("") +
+    chip("型なし", pf.nonePct, "none" + (pf.nonePct>=50 ? " dominant" : ""));
+  const top = pf.top[0];
+  if (top.pct >= 40){
+    verdict.textContent = `${top.label} 適合${top.pct}% ― でも断定はできない`;
+    verdict.className = "settled";
+  } else if (pf.nonePct >= 50){
+    verdict.textContent = `型なし優勢（${pf.nonePct}%）― 無理に当てはめない`;
+    verdict.className = "";
+  } else {
+    verdict.textContent = "型はまだ定まらない";
+    verdict.className = "";
+  }
 }
 
 function render(raw){
@@ -648,9 +719,10 @@ function render(raw){
 
   const inDip = d.state.startsWith("②");
   const items = inDip ? d.mirrorSignals : d.signals;
-  const lit = items.filter(s=>s.lit).length;
+  const counted = items.filter(s=>s.counted !== false);
+  const lit = counted.filter(s=>s.lit).length;
   $("sigTitle").textContent = inDip ? "売り尽くしシグナル" : "転換シグナル";
-  $("sigCount").textContent = `${lit}/${items.length} 点灯`;
+  $("sigCount").textContent = `${lit}/${counted.length} 点灯`;
   $("signals").innerHTML = items.map(s =>
     `<div class="sigRow ${s.lit?"lit":"unlit"}"><span class="dot"></span>` +
     `<span>${s.label}</span><span class="val">${s.value}</span></div>`).join("");
@@ -730,8 +802,10 @@ function render(raw){
   const valley = d.state.startsWith("②");
   const gate = valley ? (comp.mirror || {}) : comp;
   const condLabels = valley
-    ? [["a","安値更新の失敗"],["b","売り圧力の後退"],["d","VWAP回復"]]
-    : [["a","高値更新の失敗"],["b","出来高ピークアウト"],["d","VWAP割れ"]];
+    ? [["a","安値更新の失敗"],["b","売り圧力の後退"],["d","VWAP回復"],
+       ["f","安値から+0.3%"]]
+    : [["a","高値更新の失敗"],["b","出来高ピークアウト"],["d","VWAP割れ"],
+       ["f","高値から−0.3%"]];
   $("compositeConds").innerHTML = condLabels.map(([k,label]) =>
     `<span class="cond${gate[k] ? " lit" : ""}"><span class="dot"></span>${label}</span>`
   ).join("");
@@ -741,6 +815,7 @@ function render(raw){
   $("compositeVerdict").textContent = gate.complete
     ? (valley ? "複合サイン成立 ― 利確＋買い検討" : "複合サイン成立 ― 売り検討")
     : "複合サイン未成立 ― まだ入らない";
+  renderPattern(d);
   renderScenario(d);
   drawChart(d);
 }
