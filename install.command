@@ -10,13 +10,18 @@ echo "=== デイトレ実況モニター インストール ==="
 
 if [ -d "$APP_DIR/.git" ]; then
   echo "既存のアプリを更新します…"
-  git -C "$APP_DIR" pull --ff-only || true
+  GIT_TERMINAL_PROMPT=0 git -C "$APP_DIR" \
+    -c http.lowSpeedLimit=1000 -c http.lowSpeedTime=5 \
+    pull --ff-only || echo "更新できませんでした（ネットワーク？）。現行版で続けます。"
 else
   echo "アプリを取得します…"
   git clone "$REPO" "$APP_DIR"
 fi
 
 cd "$APP_DIR"
+# clone/pull 直後に必ず実行権限と検疫属性を自己修復する
+chmod +x "$APP_DIR"/*.command 2>/dev/null || true
+xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
 if [ ! -d .venv ]; then
   echo "Python環境を作成します…"
   python3 -m venv .venv
@@ -26,8 +31,9 @@ echo "ライブラリを入れます…"
 python3 -m pip install -q -r requirements.txt
 
 xattr -dr com.apple.quarantine "$APP_DIR" 2>/dev/null || true
+chmod +x "$APP_DIR"/*.command 2>/dev/null || true
 
-mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
+mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -52,14 +58,16 @@ cat > "$PLIST" <<EOF
   </array>
   <key>KeepAlive</key>
   <dict><key>SuccessfulExit</key><false/></dict>
-  <key>StandardOutPath</key><string>$HOME/Library/Logs/daytrade-monitor.log</string>
-  <key>StandardErrorPath</key><string>$HOME/Library/Logs/daytrade-monitor.log</string>
+  <key>StandardOutPath</key><string>$APP_DIR/launchd.log</string>
+  <key>StandardErrorPath</key><string>$APP_DIR/launchd.log</string>
 </dict>
 </plist>
 EOF
 
+launchctl bootout "gui/$(id -u)/com.takao.daytrade-monitor" 2>/dev/null || true
 launchctl unload "$PLIST" 2>/dev/null || true
-launchctl load "$PLIST"
+launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || launchctl load "$PLIST"
+chmod +x "$APP_DIR"/*.command 2>/dev/null || true
 
 echo ""
 echo "インストール完了。平日8:30に自動起動し、15:40に自動終了します。"

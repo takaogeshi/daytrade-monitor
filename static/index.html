@@ -13,16 +13,19 @@
   *{box-sizing:border-box;}
   body{margin:0;background:var(--bg);color:var(--text);
        font-family:"Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;padding:14px;}
+  .wrap{max-width:1180px;margin:0 auto;}
   .banner{display:flex;justify-content:space-between;align-items:center;gap:16px;
     background:var(--surface);border:3px solid var(--border);border-radius:14px;
     padding:14px 20px;margin-bottom:12px;transition:border-color .3s;}
   .banner.warn{border-color:var(--accent);}
   .banner.go{border-color:var(--good);}
   .banner.stop{border-color:var(--bad);}
-  #state{font-size:44px;font-weight:800;line-height:1.1;letter-spacing:.02em;}
-  .sub{color:var(--muted);font-size:14px;margin-top:4px;}
-  .clockbox{text-align:right;}
-  #clock{font-size:34px;font-weight:700;font-variant-numeric:tabular-nums;}
+  #symbolTitle{font-size:30px;font-weight:800;line-height:1.15;letter-spacing:.02em;}
+  #symbolTitle .code{color:var(--accent);}
+  #state{font-size:38px;font-weight:800;line-height:1.15;letter-spacing:.02em;margin-top:2px;}
+  .sub{color:var(--muted);font-size:14px;margin-top:5px;}
+  .clockbox{text-align:right;flex-shrink:0;}
+  #clock{font-size:30px;font-weight:700;font-variant-numeric:tabular-nums;}
   #priceLine{font-size:16px;color:var(--muted);}
   #priceLine b{color:var(--text);font-size:20px;}
   .badge{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;
@@ -32,8 +35,8 @@
   .badge.off{color:var(--bad);border-color:var(--bad);}
   .row{display:flex;gap:12px;flex-wrap:wrap;}
   .card{background:var(--surface);border:1px solid var(--border);border-radius:12px;padding:12px;}
-  .chartCard{flex:2 1 520px;}
-  .sideCard{flex:1 1 300px;}
+  .chartCard{flex:2 1 560px;min-width:0;}
+  .sideCard{flex:1 1 300px;min-width:0;}
   .cardTitle{font-size:13px;color:var(--muted);margin-bottom:6px;}
   canvas{width:100%;height:auto;display:block;}
   .sig{font-size:16px;line-height:2.0;}
@@ -52,7 +55,7 @@
   #pnlInput{width:110px;background:var(--surface2);color:var(--text);
     border:1px solid var(--border);border-radius:6px;padding:4px 8px;font-size:15px;}
   #log{background:var(--surface);border:1px solid var(--border);border-radius:12px;
-    padding:12px 16px;margin-top:12px;height:190px;overflow-y:auto;
+    padding:12px 16px;margin-top:12px;height:170px;overflow-y:auto;
     font-size:15px;line-height:1.85;}
   #log .t{color:var(--muted);font-variant-numeric:tabular-nums;}
   details{margin-top:12px;background:var(--surface);border:1px solid var(--border);
@@ -92,12 +95,12 @@
     padding:12px 18px;margin-bottom:12px;transition:background .3s,border-color .3s;}
   #compositeStrip .gateLabel{font-size:15px;color:var(--muted);font-weight:700;}
   #compositeStrip .conds{display:flex;gap:10px;flex-wrap:wrap;}
-  #compositeStrip .cond{font-size:20px;font-weight:800;padding:8px 16px;
+  #compositeStrip .cond{font-size:17px;font-weight:800;padding:7px 14px;
     border-radius:999px;border:2px solid var(--border);color:var(--muted);
     background:var(--surface2);white-space:nowrap;}
   #compositeStrip .cond.lit{background:var(--accent);border-color:var(--accent);
     color:#1a1200;}
-  #compositeStrip .verdict{font-size:30px;font-weight:800;margin-left:auto;
+  #compositeStrip .verdict{font-size:24px;font-weight:800;margin-left:auto;
     white-space:nowrap;color:var(--muted);}
   #compositeStrip.complete{border-color:var(--accent);background:#3a2a08;}
   #compositeStrip.complete .verdict{color:var(--accent);}
@@ -107,9 +110,9 @@
     border-color:var(--good);color:#04150c;}
   #announcerBar{display:flex;align-items:center;gap:16px;
     background:#101820;border:2px solid var(--border);border-radius:14px;
-    padding:14px 20px;margin-bottom:12px;min-height:84px;}
-  #announcerBar .mic{font-size:34px;}
-  #announcerText{font-size:30px;font-weight:800;line-height:1.45;flex:1;}
+    padding:12px 18px;margin-bottom:12px;min-height:72px;}
+  #announcerBar .mic{font-size:28px;}
+  #announcerText{font-size:25px;font-weight:800;line-height:1.45;flex:1;}
   #announcerText .at{color:var(--muted);font-size:16px;font-weight:600;
     margin-right:12px;font-variant-numeric:tabular-nums;}
   #ttsBtn{background:var(--surface2);color:var(--muted);
@@ -121,11 +124,13 @@
 </style>
 </head>
 <body>
+<div class="wrap">
 
 <div class="banner" id="banner">
   <div>
+    <div id="symbolTitle"><span class="code">----</span> 銘柄名取得中…</div>
     <div id="state">接続中…</div>
-    <div class="sub"><span id="symbolLine">5802 住友電工</span>
+    <div class="sub"><span id="symbolLine"></span>
       <span class="badge" id="badge">-</span>
       <span id="divergence"></span></div>
   </div>
@@ -159,7 +164,7 @@
 <div class="row">
   <div class="card chartCard">
     <div class="cardTitle">1分足 ／ 破線＝シナリオ経路 ／ 細線＝VWAP ／ 帯＝①②③ゾーン</div>
-    <canvas id="chart" width="920" height="400"></canvas>
+    <canvas id="chart" width="760" height="330"></canvas>
   </div>
   <div class="card sideCard">
     <div class="cardTitle" id="sigTitle">転換シグナル</div>
@@ -190,6 +195,8 @@
     <label><input type="checkbox" id="beepToggle"> 状態遷移で音を鳴らす</label>
   </div>
 </details>
+
+</div><!-- /.wrap -->
 
 <script>
 "use strict";
@@ -266,7 +273,7 @@ function bannerClass(state){
 
 function drawChart(d){
   const cv = $("chart"), ctx = cv.getContext("2d");
-  const W = cv.width, H = cv.height, padL = 64, padR = 92, padT = 18, padB = 34;
+  const W = cv.width, H = cv.height, padL = 54, padR = 104, padT = 14, padB = 26;
   ctx.clearRect(0,0,W,H);
   const cfg = d.config;
   const bars = d.bars || [];
@@ -284,14 +291,14 @@ function drawChart(d){
     ["②", cfg.dipLow, cfg.dipHigh, "rgba(61,220,132,.12)", "#3ddc84"],
     ["③", cfg.peak2Low, cfg.peak2High, "rgba(77,178,255,.12)", "#4db2ff"],
   ];
-  ctx.font = "bold 15px sans-serif";
+  ctx.font = "bold 12px sans-serif";
   for (const [label,zlo,zhi,fill,color] of zones){
     if (zlo==null || zhi==null) continue;
     ctx.fillStyle = fill;
     ctx.fillRect(padL, Y(zhi), W-padL-padR, Y(zlo)-Y(zhi));
     ctx.fillStyle = color; ctx.textAlign = "left";
     ctx.fillText(`${label} ${Math.round(zlo).toLocaleString()}–${Math.round(zhi).toLocaleString()}`,
-                 W-padR+8, (Y(zlo)+Y(zhi))/2 + 5);
+                 W-padR+6, (Y(zlo)+Y(zhi))/2 + 4);
   }
   // stop line
   if (cfg.stopLine){
@@ -300,20 +307,23 @@ function drawChart(d){
     ctx.lineTo(W-padR,Y(cfg.stopLine)); ctx.stroke(); ctx.setLineDash([]);
     ctx.fillStyle = "#ff5252"; ctx.textAlign = "left";
     ctx.fillText(`損切り ${Math.round(cfg.stopLine).toLocaleString()}`,
-                 W-padR+8, Y(cfg.stopLine)+5);
+                 W-padR+6, Y(cfg.stopLine)+4);
   }
   // grid + axes
   ctx.strokeStyle = "#2a3a4c"; ctx.fillStyle = "#8fa5ba";
-  ctx.font = "13px sans-serif"; ctx.lineWidth = 1;
+  ctx.font = "11px sans-serif"; ctx.lineWidth = 1;
   for (let i=0;i<=4;i++){
     const p = lo + (hi-lo)*i/4, y = Y(p);
     ctx.beginPath(); ctx.moveTo(padL,y); ctx.lineTo(W-padR,y); ctx.stroke();
-    ctx.textAlign = "right"; ctx.fillText(Math.round(p).toLocaleString(), padL-8, y+4);
+    ctx.textAlign = "right"; ctx.fillText(Math.round(p).toLocaleString(), padL-6, y+4);
   }
   ctx.textAlign = "center";
-  for (let m=0;m<=xMax;m+=15){
+  // 時刻ラベルは重ならないよう間引く（ラベル間隔が約64px以上になる刻み）
+  const plotW = W - padL - padR;
+  const tickStep = [5,10,15,30,60].find(s => plotW * s / xMax >= 64) || 60;
+  for (let m=0;m<=xMax;m+=tickStep){
     const hh = 9 + Math.floor(m/60), mm = String(m%60).padStart(2,"0");
-    ctx.fillText(`${hh}:${mm}`, X(m), H-10);
+    ctx.fillText(`${hh}:${mm}`, X(m), H-8);
   }
   // scenario path (dashed)
   ctx.strokeStyle = "#8fa5ba"; ctx.setLineDash([6,5]); ctx.lineWidth = 1.6;
@@ -347,7 +357,7 @@ function drawChart(d){
     ctx.stroke();
   }
   // state transition markers
-  ctx.font = "bold 13px sans-serif"; ctx.textAlign = "left";
+  ctx.font = "bold 11px sans-serif"; ctx.textAlign = "left";
   for (const t of (d.transitions || [])){
     if (t.minutes < 0 || t.minutes > xMax) continue;
     const x = X(t.minutes);
@@ -358,7 +368,7 @@ function drawChart(d){
     ctx.fillText(t.state, 0, 0); ctx.restore();
   }
   // actual markers ①②③
-  ctx.fillStyle = "#e8f0f8"; ctx.font = "bold 14px sans-serif";
+  ctx.fillStyle = "#e8f0f8"; ctx.font = "bold 12px sans-serif";
   const marks = [["①",d.markers.peak1],["②",d.markers.dip],["③",d.markers.peak2]];
   for (const [label,val] of marks){
     if (val==null) continue;
@@ -372,8 +382,8 @@ function drawChart(d){
     ctx.beginPath(); ctx.moveTo(padL,y); ctx.lineTo(W-padR,y);
     ctx.stroke(); ctx.setLineDash([]);
     ctx.fillStyle = "#ffb02e"; ctx.textAlign = "left";
-    ctx.font = "bold 15px sans-serif";
-    ctx.fillText(Math.round(d.main.price).toLocaleString(), W-padR+8, y+5);
+    ctx.font = "bold 13px sans-serif";
+    ctx.fillText(Math.round(d.main.price).toLocaleString(), W-padR+6, y+4);
   }
 }
 
@@ -383,8 +393,13 @@ function render(d){
   if (d.state !== lastState){ if (lastState !== null) beep(); lastState = d.state; }
   $("clock").textContent = d.clock;
   const m = d.main;
+  $("symbolTitle").innerHTML =
+    `<span class="code">${m.symbol}</span>${m.name ? " " + m.name : ""}`;
+  document.title = `${m.symbol}${m.name ? " " + m.name : ""} 実況モニター`;
+  const peerLabel = d.peer.symbol
+    ? `同業 ${d.peer.symbol}${d.peer.name ? " " + d.peer.name : ""} ／ ` : "";
   $("symbolLine").textContent =
-    `${m.symbol} ／ 寄り付き +${Math.max(0,Math.floor(d.minutesSinceOpen))}分`;
+    `${peerLabel}寄り付き +${Math.max(0,Math.floor(d.minutesSinceOpen))}分`;
   const badge = $("badge");
   badge.textContent = d.badge;
   badge.className = "badge " + (d.badge.includes("リアル") ? "live"
@@ -412,7 +427,7 @@ function render(d){
 
   const p = d.peer;
   $("peerCard").innerHTML =
-    `同業 ${p.symbol} <b>${p.price!=null?Math.round(p.price).toLocaleString():"-"}円</b> ` +
+    `同業 ${p.symbol}${p.name ? " " + p.name : ""} <b>${p.price!=null?Math.round(p.price).toLocaleString():"-"}円</b> ` +
     `<span class="note">${p.changePct!=null?(p.changePct>=0?"+":"")+p.changePct+"%":""}` +
     `${p.high!=null&&p.price!=null&&p.price>=p.high?" ／ 高値更新中":""}</span>`;
   const f = d.futures;

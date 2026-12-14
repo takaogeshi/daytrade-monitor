@@ -46,6 +46,33 @@ RECORDS_DIR = os.environ.get(
     "RECORDS_DIR", os.path.join(BASE_DIR, "records"))
 AUTO_MODE = os.environ.get("DAYTRADE_AUTO") == "1"  # launchd起動時
 
+# 銘柄コード→銘柄名。朝の判定（cron）は symbol コードだけを書くことが
+# あるため、名前はサーバー側で引く。scenario.json に symbol_name /
+# peer_name があればそちらを優先する。未知のコードはコードのみ表示。
+SYMBOL_NAMES = {
+    "5801": "古河電工", "5802": "住友電工", "5803": "フジクラ",
+    "7011": "三菱重工", "7012": "川崎重工", "3038": "神戸物産",
+    "285A": "キオクシア", "6754": "アンリツ", "6762": "TDK",
+    "6479": "ミネベアミツミ", "4063": "信越化学",
+    "6965": "浜松ホトニクス", "6357": "三精テクノロジーズ",
+    "6768": "タムラ製作所", "6962": "大真空",
+    "9984": "ソフトバンクグループ", "7203": "トヨタ自動車",
+    "7261": "マツダ", "5411": "JFEホールディングス",
+    "5401": "日本製鉄", "5406": "神戸製鋼所",
+    "6317": "北川鉄工所", "6471": "日本精工", "6268": "ナブテスコ",
+    "6339": "新東工業", "5983": "イワブチ", "6643": "戸上電機製作所",
+    "7228": "デイトナ", "4251": "恵和", "4231": "タイガースポリマー",
+    "6482": "YUSHIN", "6151": "日東工器",
+}
+
+
+def symbol_name(code, given=None):
+    """銘柄名を返す。given（scenario記載）優先、次に内蔵表、無ければ None。"""
+    if given:
+        return given
+    return SYMBOL_NAMES.get(str(code)) if code else None
+
+
 DEFAULT_CONFIG = {
     "symbol": "5802",
     "peerSymbol": "5803",
@@ -873,7 +900,10 @@ class Monitor:
             "state": self.state,
             "config": cfg,
             "main": {
-                "symbol": m.symbol, "price": m.price,
+                "symbol": m.symbol,
+                "name": symbol_name(
+                    m.symbol, (self.scenario or {}).get("symbol_name")),
+                "price": m.price,
                 "bid": m.bid, "ask": m.ask,
                 "high": m.high, "low": m.low,
                 "vwap": round(m.vwap, 1) if m.vwap else None,
@@ -884,7 +914,10 @@ class Monitor:
                 "secsSinceHigh": int(aux["secs_since_high"]),
             },
             "peer": {
-                "symbol": p.symbol, "price": p.price, "high": p.high,
+                "symbol": p.symbol,
+                "name": symbol_name(
+                    p.symbol, (self.scenario or {}).get("peer_name")),
+                "price": p.price, "high": p.high,
                 "changePct": (round((p.price / p.open_price - 1) * 100, 2)
                               if p.price and p.open_price else None),
             },
@@ -965,7 +998,8 @@ class Monitor:
             self.narrate(
                 f"本日のシナリオを取り込んだ：{scn.get('judgement', '')} "
                 f"{scn.get('pattern_label', '')} "
-                f"{self.config['symbol']} "
+                f"{self.config['symbol']}"
+                f"{symbol_name(self.config['symbol'], scn.get('symbol_name')) or ''} "
                 f"①{self.config['peak1Low']}–{self.config['peak1High']}円 "
                 f"②{self.config['dipLow']}–{self.config['dipHigh']}円 "
                 f"③{self.config['peak2Low']}–{self.config['peak2High']}円 "
@@ -1052,7 +1086,12 @@ def scenario_summary(scn):
         "judgement": scn.get("judgement"),
         "pattern": scn.get("pattern"),
         "patternLabel": scn.get("pattern_label"),
-        "symbolName": scn.get("symbol_name"),
+        "symbol": scn.get("symbol"),
+        "symbolName": symbol_name(scn.get("symbol"),
+                                  scn.get("symbol_name")),
+        "peerSymbol": scn.get("peer_symbol"),
+        "peerName": symbol_name(scn.get("peer_symbol"),
+                                scn.get("peer_name")),
         "material": {
             "soxPct": mat.get("sox_pct"),
             "nasdaqPct": mat.get("nasdaq_pct"),
@@ -1086,15 +1125,37 @@ def fetch_scenario():
         return None
 
 
+def load_local_scenario():
+    """ネットワーク不通時の fallback: 同梱 scenario.json を読む。"""
+    try:
+        with open(os.path.join(BASE_DIR, "scenario.json"),
+                  encoding="utf-8") as fh:
+            return json.load(fh)
+    except Exception:
+        return None
+
+
 async def scenario_task(monitor):
-    """起動時＋08:00–09:05の間60秒ごとに当日のシナリオを取り込む。"""
+    """当日のシナリオを取り込む。
+
+    起動時＋08:00–09:30の間60秒ごと。取得失敗（ネットワーク不通等）は
+    20秒間隔で再試行し続け、復旧したら自動で取り込む。未取得の間は
+    窓の外でも試行を続ける。取得できない間は同梱 scenario.json が
+    本日分ならそれを暫定適用する。
+    """
     warned = False
     while True:
         now = monitor.clock.now()
         in_window = (datetime.time(8, 0) <= now.time()
-                     <= datetime.time(9, 5))
+                     <= datetime.time(9, 30))
+        sleep_sec = 60
         if monitor.sim or in_window or monitor.scenario is None:
             scn = await asyncio.to_thread(fetch_scenario)
+            if not scn and monitor.scenario is None:
+                scn = load_local_scenario()
+                if scn:
+                    print("配信シナリオ取得失敗。"
+                          "同梱 scenario.json を暫定使用する。")
             if scn:
                 today = now.strftime("%Y-%m-%d")
                 key = json.dumps(scn, sort_keys=True, ensure_ascii=False)
@@ -1110,26 +1171,48 @@ async def scenario_task(monitor):
                     monitor.narrate(
                         f"配信シナリオは{scn.get('date')}分で本日分ではない。"
                         "朝の判定の到着を待つ。")
-            elif not warned and not monitor.sim:
-                warned = True
-                monitor.narrate(
-                    "シナリオを取得できない。接続を確認しつつ再試行する。")
+            else:
+                # ネットワーク不通の可能性。短い間隔で再試行し続ける
+                sleep_sec = 20
+                if not warned and not monitor.sim:
+                    warned = True
+                    monitor.narrate(
+                        "シナリオを取得できない。接続の復旧を待ちつつ"
+                        "20秒ごとに再試行する。")
         if monitor.sim and monitor.scenario is not None:
             return
-        await asyncio.sleep(60)
+        await asyncio.sleep(sleep_sec)
+
+
+def _chmod_commands():
+    """*.command の実行権限を自己修復する（pull有無・成否によらず）。"""
+    for name in os.listdir(BASE_DIR):
+        if name.endswith(".command"):
+            try:
+                os.chmod(os.path.join(BASE_DIR, name), 0o755)
+            except OSError:
+                pass
 
 
 def self_update():
     """.git があれば git pull --ff-only で自己更新する（最大10秒）。"""
+    _chmod_commands()
     if not os.path.isdir(os.path.join(BASE_DIR, ".git")):
         return
     try:
+        env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
         r = subprocess.run(
-            ["git", "-C", BASE_DIR, "pull", "--ff-only"],
-            capture_output=True, text=True, timeout=10)
+            ["git", "-C", BASE_DIR,
+             "-c", "http.lowSpeedLimit=1000",
+             "-c", "http.lowSpeedTime=5",
+             "pull", "--ff-only"],
+            capture_output=True, text=True, timeout=15, env=env)
         print("自己更新:", (r.stdout or r.stderr).strip()[:200])
     except Exception as e:
         print(f"自己更新をスキップ: {e}")
+    finally:
+        # git pull で .command の実行権限が落ちても自己修復する
+        _chmod_commands()
 
 
 SIM_PATH = [
@@ -1220,6 +1303,8 @@ async def ib_task(monitor):
             "pip install -r requirements.txt を実行してほしい。")
         return
     ports = [4001, 7497, 4002, 7496]
+    backoff = 5  # 再接続間隔（秒）。失敗のたびに倍化、上限30秒
+    last_warn = 0.0
     while True:
         ib = IB()
         connected = False
@@ -1228,6 +1313,7 @@ async def ib_task(monitor):
                 await ib.connectAsync("127.0.0.1", port,
                                       clientId=78, timeout=5, readonly=True)
                 connected = True
+                backoff = 5
                 monitor.narrate(
                     f"IB Gateway に接続した（ポート{port}、読み取り専用）。")
                 break
@@ -1238,8 +1324,14 @@ async def ib_task(monitor):
                     pass
         if not connected:
             monitor.badge = "接続なし"
-            monitor.narrate("IB Gateway に接続できない。30秒後に再試行する。")
-            await asyncio.sleep(30)
+            # 実況が再試行メッセージで埋まらないよう警告は5分に1回まで
+            if time.monotonic() - last_warn >= 300:
+                last_warn = time.monotonic()
+                monitor.narrate(
+                    "IB Gateway に接続できない。"
+                    "ネットワークとGateway起動を確認しつつ再試行を続ける。")
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30)
             continue
         try:
             ib.reqMarketDataType(1)
@@ -1326,14 +1418,20 @@ async def ib_task(monitor):
                 await asyncio.sleep(5)
             monitor.badge = "接続なし"
             monitor.narrate("IB Gateway との接続が切れた。再接続を試みる。")
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30)
         except Exception as e:
             monitor.badge = "接続なし"
-            monitor.narrate(f"IB接続でエラー（{e}）。30秒後に再試行する。")
+            if time.monotonic() - last_warn >= 300:
+                last_warn = time.monotonic()
+                monitor.narrate(
+                    f"IB接続でエラー（{e}）。再試行を続ける。")
             try:
                 ib.disconnect()
             except Exception:
                 pass
-            await asyncio.sleep(30)
+            await asyncio.sleep(backoff)
+            backoff = min(backoff * 2, 30)
 
 
 CLIENTS = set()
