@@ -82,6 +82,11 @@
   .candTab .dots .dot.lit{background:var(--amber);border-color:var(--amber);}
   .candTab .factor{font-size:12px;color:var(--faint);margin-top:3px;
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}
+  .candTab .subLine{font-size:12px;font-weight:700;margin-top:4px;
+    white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--faint);}
+  .candTab .subLine.ok{color:var(--green);}
+  .candTab .subLine.bad{color:var(--red);}
+  .candTab .subLine.warnSub{color:var(--amber);}
   @keyframes tabFlash{0%,100%{border-color:var(--border);}
     50%{border-color:var(--amber);background:#2e2208;}}
   .candTab.flash{animation:tabFlash 1s ease-in-out infinite;}
@@ -269,11 +274,14 @@
   </div>
   <div class="headClock">
     <div id="clock">--:--:--</div>
-    <div class="connLine"><span id="connDot"></span><span id="badge">-</span></div>
+    <div class="connLine"><span id="connDot"></span><span id="badge">-</span><span id="appVersion">v2.3 (2026-12-15)</span></div>
+    <div id="selfUpdateNote" style="display:none;font-size:11px;color:var(--amber);text-align:right;margin-top:2px;"></div>
   </div>
 </header>
 
 <nav id="candidateTabs" aria-label="候補銘柄"></nav>
+
+<div id="subWarn" style="display:none;padding:12px 20px;font-size:17px;font-weight:800;text-align:center;border-radius:var(--radius);background:#2a1414;color:var(--red);border:2px solid var(--red);"></div>
 
 <section class="card" id="banner">
   <div id="state">接続中…</div>
@@ -370,7 +378,7 @@ const FIELDS = [
   ["peak2Low","③ゾーン下限","number"],["peak2High","③ゾーン上限","number"],
   ["peak2ByMin","③到達想定(分)","number"],
   ["stopLine","損切りライン","number"],["shares","株数","number"],
-  ["lossLimit","損失上限(円)","number"],["endMin","終了(寄り付き後分)","number"],
+  ["lossLimit","損失上限(円)","number"],["endMin","想定時間帯終了(寄り付き後分)","number"],
 ];
 const formGrid = $("formGrid");
 for (const [key,label,type] of FIELDS){
@@ -596,6 +604,18 @@ function gateDots(c){
     `<span class="dot${gate[k] ? " lit" : ""}"></span>`).join("");
 }
 
+function subLineHtml(c){
+  const s = c.subscription;
+  if (!s) return "";
+  const cls = s.status === "receiving" || s.status === "sim" ? "ok"
+    : s.status === "no_data" || s.status === "error"
+      || s.status === "disconnected" ? "bad" : "warnSub";
+  const ago = s.lastTickAgoSec != null
+    ? `（最終tick ${s.lastTickAgoSec}秒前）` : "（tick未受信）";
+  const re = s.resubscribes ? ` 再購読${s.resubscribes}回` : "";
+  return `<div class="subLine ${cls}">購読: ${s.label}${ago}${re}</div>`;
+}
+
 function renderTabs(d){
   const cands = d.candidates || [d];
   const nav = $("candidateTabs");
@@ -622,6 +642,7 @@ function renderTabs(d){
       `<span class="dots">${gateDots(c)}</span>` +
       `<span class="stateBadge ${badgeCls}">${c.state}</span></div>` +
       (c.factorJa ? `<div class="factor">${c.factorJa}</div>` : "") +
+      subLineHtml(c) +
       `</button>`;
   }).join("");
   nav.querySelectorAll(".candTab").forEach(el => {
@@ -684,8 +705,32 @@ function render(raw){
   const d = Object.assign({}, raw, cand,
     {badge: raw.badge, clock: raw.clock, futures: raw.futures,
      scenario: cand.scenario || raw.scenario});
-  $("state").textContent = d.state;
+  $("state").textContent = d.state
+    + (d.scenarioDone ? "（シナリオ完了・監視継続）"
+       : d.scenarioWindowEnded ? "（想定時間帯終了・監視継続）" : "");
   $("banner").className = bannerClass(d);
+  if (raw.version) $("appVersion").textContent = raw.version;
+  const su = raw.selfUpdate, suNote = $("selfUpdateNote");
+  if (su && su.status === "失敗"){
+    suNote.style.display = "block";
+    suNote.textContent = "⚠ 自己更新失敗（古い版の可能性）";
+    suNote.title = su.detail || "";
+  } else {
+    suNote.style.display = "none";
+  }
+  const sub = d.subscription, subWarn = $("subWarn");
+  if (sub && ["no_data", "error", "quote_only"].includes(sub.status)){
+    subWarn.style.display = "block";
+    subWarn.textContent =
+      `⚠ ${d.main.symbol}${d.main.name ? " " + d.main.name : ""} の購読: ` +
+      `${sub.label}` +
+      (sub.lastTickAgoSec != null
+        ? `（最終tick ${sub.lastTickAgoSec}秒前）` : "（tick未受信）") +
+      (sub.resubscribes ? `／再購読 ${sub.resubscribes}回` : "") +
+      " ― 自動で張り直し中。この銘柄はまだ入らない。";
+  } else {
+    subWarn.style.display = "none";
+  }
   renderPhaseDots(d.state);
   if (d.state !== lastState){ if (lastState !== null) beep(); lastState = d.state; }
   $("clock").textContent = d.clock;
@@ -696,7 +741,8 @@ function render(raw){
   const peerLabel = d.peer.symbol
     ? `同業 ${d.peer.symbol}${d.peer.name ? " " + d.peer.name : ""} ／ ` : "";
   $("symbolLine").textContent =
-    `${peerLabel}寄り付き +${Math.max(0,Math.floor(d.minutesSinceOpen))}分`;
+    `${peerLabel}寄り付き +${Math.max(0,Math.floor(d.minutesSinceOpen))}分` +
+    (d.subscription ? ` ／ 購読: ${d.subscription.label}` : "");
   $("badge").textContent = d.badge;
   $("connDot").className = d.badge.includes("リアル") ? "live"
     : d.badge.includes("遅延") ? "delayed"

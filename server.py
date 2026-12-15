@@ -45,6 +45,16 @@ SCENARIO_URL = os.environ.get(
 RECORDS_DIR = os.environ.get(
     "RECORDS_DIR", os.path.join(BASE_DIR, "records"))
 AUTO_MODE = os.environ.get("DAYTRADE_AUTO") == "1"  # launchd起動時
+APP_VERSION = "v2.3 (2026-12-15)"
+# 実況ハートビート間隔（秒）。2026-12-15、実況が途中で止まって
+# リアルタイム感がないとの指摘を受け、15–20秒ごとに必ず出す。
+HEARTBEAT_SEC = 18
+MAX_RESUBSCRIBES = 6       # 1銘柄あたり自動再購読の上限（間隔は逓増）
+# 自己更新（git pull）の結果。失敗したら画面の隅に小さく出す
+SELF_UPDATE = {"status": "未実行", "detail": ""}
+MARKET_CLOSE_MIN = 390      # 15:30 引け（寄り付き9:00から390分）
+LUNCH_START_MIN = 150       # 11:30
+LUNCH_END_MIN = 210         # 12:30
 
 # 銘柄コード→銘柄名。朝の判定（cron）は symbol コードだけを書くことが
 # あるため、名前はサーバー側で引く。scenario.json に symbol_name /
@@ -374,6 +384,8 @@ class Engine:
         self.announcer_lines = []
         self.latest_announcer = None
         self._ann_last = {}       # category -> datetime
+        self._hb_last_sig = None  # 直前ハートビートの内容署名
+        self._hb_streak = 0       # 同内容が続いた回数（間隔を伸ばす）
         self._ann_open_done = False
         self._ann_rng = random.Random(20261214)
         # 相対ゾーンの寄り付き換算済みフラグ
@@ -388,6 +400,13 @@ class Engine:
         self._pat_none_dominant = False
         self._pat_e_warning = False
         self._pat_top40_armed = True
+        # シナリオ想定時間帯（endMin）を過ぎても監視は引けまで続ける。
+        # 「終了」は引け（15:30）だけ。2026-12-15、11:00で画面が
+        # 突然「終了」になった問題への修正。
+        self.scenario_window_ended = False
+        self._window_end_noticed = False
+        self.scenario_done = False
+        self._peak2_timeout_noticed = False
 
     def narrate(self, text):
         t = self.clock.now().strftime("%H:%M:%S")
@@ -409,6 +428,8 @@ class Engine:
                 "name": self.display_name,
                 "price": self.main.price}
         self.announcer_lines.append(line)
+        if len(self.announcer_lines) > 800:
+            self.announcer_lines = self.announcer_lines[-800:]
         self.latest_announcer = line
         self.narrate(f"🎙 {text}")
         return True
@@ -443,9 +464,22 @@ class Engine:
         m = self.main
         price = m.price
         minutes = self.clock.minutes_since_open()
-        if price is None or minutes < 0 or minutes > 90:
+        # 旧版は寄り後90分で実況を打ち切っていた（2026-12-15指摘）。
+        # 監視は引け15:30まで続くので、実況も引けまで続ける。
+        if minutes < 0 or minutes > MARKET_CLOSE_MIN:
             return
         if self.state in ("見送り", "終了"):
+            return
+        if price is None:
+            # 候補銘柄のデータが来ていないこと自体を実況する
+            # （2026-12-15、マツダ7261が無表示のままだった問題）。
+            # 購読の張り直しは ib_task のウォッチドッグが行う。
+            if minutes >= 1:
+                self.announce(
+                    f"{self.display_name}（{self.config['symbol']}）の"
+                    "データがまだ来ていない。購読を確認・張り直し中。"
+                    "この銘柄はまだ入らない。",
+                    "no_data", cooldown=45)
             return
         buy_ratio = aux.get("buy_ratio")
         vel = self._velocity(60)
@@ -537,10 +571,39 @@ class Engine:
                 "まだわからない。",
             ]), "dip_move", cooldown=180)
 
-        # ハートビート（45秒以上実況がなければ）
+        # ハートビート（HEARTBEAT_SEC秒ごとに必ず出す。現在値・速度・
+        # 約定方向・型適合・複合サインを毎回含める）。イベント実況に
+        # 押し負けてデータ付き実況が途切れないよう、間隔は前回
+        # ハートビートから数え、直近8秒以内に別実況が出ていた場合
+        # だけ少しずらす。
         last_any = self._ann_last.get("_any")
-        if (last_any is None
-                or (self.clock.now() - last_any).total_seconds() >= 50):
+        last_hb = self._ann_last.get("heartbeat")
+        now_dt = self.clock.now()
+        # 同じ文の繰り返しを避ける：価格・速度・約定方向・型・複合が
+        # 変わらなければ間隔を 18→36→54秒と伸ばす（上限60秒）。
+        # 値が動けば即座に通常間隔へ戻る。
+        pf_top = (self.pattern_fit or {}).get("top") or []
+        hb_sig = (self.state, round(price),
+                  None if vel is None else round(vel),
+                  None if buy_ratio is None
+                  else round(buy_ratio * 20),
+                  pf_top[0]["label"] if pf_top else None,
+                  pf_top[0]["pct"] if pf_top else None,
+                  valley_lit if in_dip else peak_lit,
+                  self.scenario_window_ended, self.scenario_done)
+        hb_interval = min(
+            HEARTBEAT_SEC * (1 + min(self._hb_streak, 2)), 60)
+        if hb_sig != self._hb_last_sig:
+            hb_interval = HEARTBEAT_SEC
+        if ((last_hb is None
+             or (now_dt - last_hb).total_seconds() >= hb_interval)
+                and (last_any is None
+                     or (now_dt - last_any).total_seconds() >= 8)):
+            if hb_sig == self._hb_last_sig:
+                self._hb_streak += 1
+            else:
+                self._hb_streak = 0
+            self._hb_last_sig = hb_sig
             peer_note = ""
             if self.peer.price and self.peer.open_price:
                 pc = (self.peer.price / self.peer.open_price - 1) * 100
@@ -549,28 +612,47 @@ class Engine:
             if self.futures_available and aux.get("fut_dd") is not None:
                 fut_note = f"先物は高値から−{aux['fut_dd']:.2f}%。"
             gate = valley_lit if in_dip else peak_lit
+            vel_note = (f"速度{vel:+.0f}円/分、" if vel is not None
+                        else "速度は計測中、")
+            agg_note = (f"買い成行{buy_ratio * 100:.0f}%、"
+                        if buy_ratio is not None else "約定方向は計測中、")
+            pf = self.pattern_fit or {}
+            if pf.get("top"):
+                fit_note = (f"{pf['top'][0]['label']}適合"
+                            f"{pf['top'][0]['pct']}%"
+                            f"（型なし{pf.get('nonePct', '-')}%)、")
+            else:
+                fit_note = "型はまだ定まらず、"
+            window_note = ("シナリオ想定時間帯は終了、監視は継続中。"
+                           if self.scenario_window_ended else "")
+            done_note = ("シナリオは完了、監視は継続中。"
+                         if self.scenario_done else "")
             if gate >= 4:
                 # 複合成立中は断定可。③局面では利確検討として言う
                 if self.state.startswith("③"):
                     text = (f"{self.state}、{price:,.0f}円。"
+                            f"{vel_note}{agg_note}{fit_note}"
                             "複合サイン4/4。③の利確検討。"
                             "でも大きく入らないで。")
                 elif in_dip:
                     text = (f"{self.state}、{price:,.0f}円。"
+                            f"{vel_note}{agg_note}{fit_note}"
                             "複合サイン4/4。利確＋買い検討。"
                             "でも大きく入らないで。")
                 else:
                     text = (f"{self.state}、{price:,.0f}円。"
+                            f"{vel_note}{agg_note}{fit_note}"
                             "複合サイン4/4。売り検討。"
                             "でも大きく入らないで。")
-                self.announce(text, "heartbeat", cooldown=180)
+                self.announce(text + window_note + done_note,
+                              "heartbeat", cooldown=HEARTBEAT_SEC)
                 return
-            self.announce(self._pick([
-                f"様子見。{self.state}、現在{price:,.0f}円。"
-                f"複合サインは{gate}/4。まだ入らない。",
-                f"{self.state}、{price:,.0f}円。{peer_note}{fut_note}"
-                "まだわからない。",
-            ]), "heartbeat", cooldown=50)
+            self.announce(
+                f"{self.state}、現在{price:,.0f}円。"
+                f"{vel_note}{agg_note}{fit_note}"
+                f"複合サインは{gate}/4。{peer_note}{fut_note}"
+                f"{window_note}{done_note}まだ入らない。",
+                "heartbeat", cooldown=HEARTBEAT_SEC)
 
     def set_state(self, new_state, detail=""):
         if new_state != self.state:
@@ -1022,8 +1104,13 @@ class Engine:
         return score
 
     def _pattern_tick(self, minutes):
-        """毎分、型適合スコアを再計算する。実況は形の変化イベントのみ。"""
-        if minutes < 0 or minutes > 120 or not self.main.price:
+        """毎分、型適合スコアを再計算する。実況は形の変化イベントのみ。
+
+        測定は9:00–11:00窓だが、11:00で表示を凍らせると古い適合%を
+        現在のものとして読ませるため、引けまで再計算を続ける
+        （11:00以降は測定窓の外挿である点に注意）。
+        """
+        if minutes < 0 or minutes > MARKET_CLOSE_MIN or not self.main.price:
             return
         minute_floor = int(math.floor(minutes))
         if minute_floor == self._pat_last_minute:
@@ -1207,6 +1294,27 @@ class Engine:
         self._pattern_tick(minutes)
         self._sample_signal_series(sig_items, aux, minutes)
         self._update_divergence(minutes)
+        # 「終了」は引け（15:30）だけ。シナリオ想定時間帯の経過や
+        # ③不発で監視を止めない（2026-12-15、11:00で突然「終了」）。
+        if (minutes >= MARKET_CLOSE_MIN
+                and self.state not in ("終了", "見送り")):
+            self.set_state(
+                "終了", "引け。監視終了。持ち越し禁止、手仕舞い確認。")
+        if (minutes > cfg["endMin"] and not self._window_end_noticed
+                and self.state not in ("終了", "見送り")):
+            self._window_end_noticed = True
+            self.scenario_window_ended = True
+            end_hh = 9 + int(cfg["endMin"]) // 60
+            end_mm = int(cfg["endMin"]) % 60
+            self.narrate(
+                f"シナリオ想定時間帯（〜{end_hh}:{end_mm:02d}）を過ぎた。"
+                "監視は引け15:30まで続ける。"
+                "持ち越し禁止、手仕舞い確認。")
+            if self.is_active_fn():
+                self.announce(
+                    "シナリオの想定時間帯は過ぎた。でも監視は"
+                    "引けまで続ける。持ち越し禁止、手仕舞い確認。",
+                    "window_end")
         if price is None or self.state in ("シナリオ崩れ", "終了", "見送り"):
             self.mountain = {"peak": False, "valley": False}
             return sig_items, aux
@@ -1297,8 +1405,13 @@ class Engine:
                     f"{price:,.0f}円、③ゾーン"
                     f"（{cfg['peak2Low']}–{cfg['peak2High']}円）接近。"
                     "③は①より一段低い高値が鏡像の含意。")
-            elif minutes > cfg["peak2ByMin"] + 15:
-                self.set_state("終了", "③が来ないまま想定時刻を過ぎた。")
+            elif (minutes > cfg["peak2ByMin"] + 15
+                    and not self._peak2_timeout_noticed):
+                # ③不発でも「終了」にはしない。監視は引けまで続く。
+                self._peak2_timeout_noticed = True
+                self.narrate(
+                    "③が来ないまま想定時刻を過ぎた。"
+                    "シナリオは想定外。監視は引けまで続ける。")
         elif self.state == "③接近":
             if lit != self._last_signal_count:
                 self._last_signal_count = lit
@@ -1312,12 +1425,14 @@ class Engine:
                     f"③高値{self.phase_high:,.0f}円付近で"
                     f"転換シグナル{lit}個。利確検討。")
         elif self.state == "③確認":
-            if self.phase_high and price <= self.phase_high - 15:
-                self.set_state("終了", "③から垂れた。シナリオ完了。")
-        if (self.state not in ("シナリオ崩れ", "終了")
-                and minutes > cfg["endMin"]):
-            self.set_state("終了",
-                           "想定時間帯を終了。持ち越し禁止、手仕舞い確認。")
+            if (self.phase_high and price <= self.phase_high - 15
+                    and not self.scenario_done):
+                # シナリオ完了でも画面を「終了」に倒さない。
+                # 監視と実況は引けまで続ける。
+                self.scenario_done = True
+                self.narrate(
+                    "③から垂れた。シナリオ完了。監視は引けまで続ける。"
+                    "持ち越し禁止、手仕舞い確認。")
         self._composite_narration()
         if self.state not in ("シナリオ崩れ", "終了"):
             self._mountain_check(sig_items)
@@ -1331,7 +1446,8 @@ class Engine:
         約定方向 c は歴史データで再構成できず未検証のため、
         実地の記録を貯めて後から監査できるようにする。
         """
-        if self.main.price is None or minutes < 0 or minutes > 95:
+        if (self.main.price is None or minutes < 0
+                or minutes > MARKET_CLOSE_MIN):
             return
         now = self.clock.now()
         if (self._last_signal_sample is not None
@@ -1455,6 +1571,8 @@ class Engine:
             "zonesRelative": bool(self.zones_pct),
             "zonesAnchored": self.zones_anchored,
             "patternFit": self.pattern_fit,
+            "scenarioWindowEnded": self.scenario_window_ended,
+            "scenarioDone": self.scenario_done,
             "mountain": self.mountain,
             "divergence": self.divergence,
             "composite": self.composite,
@@ -1688,6 +1806,71 @@ def candidate_scenarios(scn):
     return out
 
 
+def in_trading_session(minutes):
+    """東証の取引時間内か（昼休み11:30–12:30を除く）。"""
+    return (2 <= minutes < LUNCH_START_MIN
+            or LUNCH_END_MIN + 2 <= minutes < MARKET_CLOSE_MIN)
+
+
+def subscription_stale(entry, now, minutes):
+    """購読が死んでいる（張り直すべき）か。
+
+    取引時間内に tick-by-tick（約定・気配）が180秒以上来ていなければ
+    死んでいる扱い。寄り付き直後・後場開始直後・張り直し直後は
+    180秒の猶予を置く。再試行間隔は試行回数で延ばす（上限300秒）。
+    2026-12-15、マツダ7261が無表示のまま放置された問題への対策。
+    """
+    if not entry or not in_trading_session(minutes):
+        return False
+    if entry.get("resubscribes", 0) >= MAX_RESUBSCRIBES:
+        return False  # 上限到達。画面表示で知らせ、無限再試行しない
+    last_tbt = entry.get("last_tbt_at")
+    if last_tbt and (now - last_tbt).total_seconds() <= 180:
+        return False
+    segment_start_min = 0 if minutes < LUNCH_START_MIN else LUNCH_END_MIN
+    segment_start = now.replace(hour=9, minute=0, second=0,
+                                microsecond=0) + datetime.timedelta(
+                                    minutes=segment_start_min)
+    reference = max([t for t in (entry.get("subscribed_at"),
+                                 segment_start) if t is not None])
+    if (now - reference).total_seconds() <= 180:
+        return False
+    last_attempt = entry.get("last_attempt_at")
+    if last_attempt:
+        interval = min(120 * (2 ** min(entry.get("resubscribes", 0), 2)),
+                       300)
+        if (now - last_attempt).total_seconds() < interval:
+            return False
+    return True
+
+
+def resubscribe_symbol(ib, contract, handler, md_handler=None):
+    """1銘柄分の購読を張り直す（読み取り専用。発注系は呼ばない）。
+
+    既存の market data / tick-by-tick を解除してから再購読し、
+    handler を付け直す。解除APIの引数は ib_async の版で揺れるため、
+    失敗しても再購読側は続行する。
+    """
+    try:
+        ib.cancelMktData(contract)
+    except Exception:
+        pass
+    for tick_type in ("AllLast", "BidAsk"):
+        try:
+            ib.cancelTickByTickData(contract, tick_type)
+        except Exception:
+            pass
+    tickers = {"md": ib.reqMktData(contract, "", False, False),
+               "tbt": {}}
+    if md_handler is not None:
+        tickers["md"].updateEvent += md_handler
+    for tick_type in ("AllLast", "BidAsk"):
+        t = ib.reqTickByTickData(contract, tick_type, 0, False)
+        t.updateEvent += handler
+        tickers["tbt"][tick_type] = t
+    return tickers
+
+
 class Monitor:
     """統括。候補（最大3銘柄）ごとに Engine を持ち、表示中銘柄の
     フル実況と、他銘柄の重要イベント通知を束ねる。"""
@@ -1704,6 +1887,9 @@ class Monitor:
         self.active_index = 0
         self.record_written = False
         self.sub_version = 0       # IB購読集合の世代
+        # 銘柄ごとの購読状態（画面表示と自動再購読の判断材料）
+        self.subscriptions = {}
+        self.ib_connected = False
         self.engines = [self._make_engine(0, {})]
 
     def _make_engine(self, rank, meta):
@@ -1771,6 +1957,88 @@ class Monitor:
                     syms.append(sym)
         return syms
 
+    # ── 購読状態（銘柄ごと。無表示の候補を放置しないため） ──────
+    def _sub_entry(self, key, symbol=None, name=None):
+        entry = self.subscriptions.get(key)
+        if entry is None:
+            entry = {"key": key, "symbol": symbol or key, "name": name,
+                     "subscribed_at": None, "last_tbt_at": None,
+                     "last_activity_at": None, "tick_count": 0,
+                     "resubscribes": 0, "last_attempt_at": None,
+                     "error": None}
+            self.subscriptions[key] = entry
+        if symbol:
+            entry["symbol"] = symbol
+        if name:
+            entry["name"] = name
+        return entry
+
+    def note_subscribed(self, key, symbol=None, name=None):
+        entry = self._sub_entry(key, symbol, name)
+        entry["subscribed_at"] = self.clock.now()
+        return entry
+
+    def note_tick(self, key, kind="tbt"):
+        entry = self._sub_entry(key)
+        now = self.clock.now()
+        entry["last_activity_at"] = now
+        if kind == "tbt":
+            entry["last_tbt_at"] = now
+            entry["tick_count"] += 1
+            entry["error"] = None
+
+    def note_sub_error(self, key, message):
+        entry = self._sub_entry(key)
+        entry["error"] = str(message)[:200]
+
+    def subscription_payload(self, key, symbol=None, name=None):
+        entry = self._sub_entry(key, symbol, name)
+        now = self.clock.now()
+        minutes = self.clock.minutes_since_open()
+
+        def ago(t):
+            return (round((now - t).total_seconds())
+                    if t is not None else None)
+
+        tbt_ago = ago(entry["last_tbt_at"])
+        act_ago = ago(entry["last_activity_at"])
+        if self.sim:
+            status = "sim"
+            label = ("シミュレーション受信中" if act_ago is not None
+                     else "シミュレーション待機")
+        elif not self.ib_connected:
+            status, label = "disconnected", "IB未接続"
+        elif minutes < 0:
+            status = "waiting"
+            label = ("寄り付き前（購読済み）"
+                     if entry["subscribed_at"] else "寄り付き前（未購読）")
+        elif LUNCH_START_MIN <= minutes < LUNCH_END_MIN:
+            status, label = "lunch", "昼休み"
+        elif minutes >= MARKET_CLOSE_MIN:
+            status, label = "closed", "引け後"
+        elif tbt_ago is not None and tbt_ago <= 60:
+            status, label = "receiving", "受信中"
+        elif act_ago is not None and act_ago <= 60:
+            status = "quote_only"
+            label = "気配のみ（約定tickなし・再購読対象）"
+        elif entry["resubscribes"] >= MAX_RESUBSCRIBES:
+            status = "error"
+            label = "データなし（再購読上限・要確認）"
+        elif entry["error"] and entry["tick_count"] == 0:
+            status = "error"
+            label = f"データなし（{entry['error']}）"
+        else:
+            status, label = "no_data", "データなし（再購読待ち）"
+        return {
+            "symbol": entry["symbol"], "name": entry["name"],
+            "status": status, "label": label,
+            "lastTickAgoSec": tbt_ago,
+            "lastActivityAgoSec": act_ago,
+            "tickCount": entry["tick_count"],
+            "resubscribes": entry["resubscribes"],
+            "error": entry["error"],
+        }
+
     def apply_scenario(self, scn):
         self.scenario = scn
         pairs = candidate_scenarios(scn)
@@ -1798,9 +2066,23 @@ class Monitor:
     def payload(self):
         cands = [e.candidate_payload(active=(i == self.active_index))
                  for i, e in enumerate(self.engines)]
+        for cand, engine in zip(cands, self.engines):
+            cand["subscription"] = self.subscription_payload(
+                engine.config["symbol"], engine.config["symbol"],
+                engine.display_name)
+            peer_sym = engine.config.get("peerSymbol")
+            cand["peerSubscription"] = (
+                self.subscription_payload(peer_sym, peer_sym)
+                if peer_sym else None)
         # トップレベルは主役候補（従来形式の互換）＋統括情報
         top = dict(cands[0])
         top["badge"] = self.badge
+        top["version"] = APP_VERSION
+        top["selfUpdate"] = dict(SELF_UPDATE)
+        top["ibConnected"] = self.ib_connected
+        top["subscriptions"] = [
+            self.subscription_payload(key)
+            for key in self.subscriptions]
         top["scenario"] = scenario_summary(self.scenario)
         top["candidates"] = cands
         top["activeIndex"] = self.active_index
@@ -1963,6 +2245,7 @@ def self_update():
     """.git があれば git pull --ff-only で自己更新する（最大10秒）。"""
     _chmod_commands()
     if not os.path.isdir(os.path.join(BASE_DIR, ".git")):
+        SELF_UPDATE.update(status="対象外", detail=".git なし")
         return
     try:
         env = dict(os.environ, GIT_TERMINAL_PROMPT="0")
@@ -1972,9 +2255,19 @@ def self_update():
              "-c", "http.lowSpeedTime=5",
              "pull", "--ff-only"],
             capture_output=True, text=True, timeout=15, env=env)
-        print("自己更新:", (r.stdout or r.stderr).strip()[:200])
+        detail = (r.stdout or r.stderr).strip()[:200]
+        print("自己更新:", detail)
+        if r.returncode == 0:
+            SELF_UPDATE.update(status="成功", detail=detail)
+        else:
+            # 失敗を握り潰さない。ログ＋画面の隅に小さく出す
+            # （2026-12-15、取得失敗に気づかず古い画面が出た）
+            SELF_UPDATE.update(status="失敗", detail=detail)
+            print(f"自己更新に失敗（古い版で起動する）: {detail}",
+                  flush=True)
     except Exception as e:
-        print(f"自己更新をスキップ: {e}")
+        SELF_UPDATE.update(status="失敗", detail=str(e)[:200])
+        print(f"自己更新をスキップ: {e}", flush=True)
     finally:
         # git pull で .command の実行権限が落ちても自己修復する
         _chmod_commands()
@@ -2016,7 +2309,7 @@ async def sim_task(monitor):
     fut_rng = random.Random(225)
     while True:
         minutes = monitor.clock.minutes_since_open()
-        if minutes > 95:
+        if minutes > MARKET_CLOSE_MIN:
             await asyncio.sleep(1.0)
             continue
         rel_main = 0.0
@@ -2069,6 +2362,13 @@ async def sim_task(monitor):
             engine.peer.on_quote(peer_price - 1, peer_price + 1)
             engine.peer.on_trade(monitor.clock.now(), minutes, peer_price,
                                  rng.randint(100, 900))
+            if engine.config["symbol"] not in monitor.subscriptions:
+                monitor.note_subscribed(engine.config["symbol"],
+                                        engine.config["symbol"],
+                                        engine.display_name)
+            monitor.note_tick(engine.config["symbol"], "tbt")
+            if engine.config.get("peerSymbol"):
+                monitor.note_tick(engine.config["peerSymbol"], "tbt")
         fut_price = round(
             (fut_base * (1 + rel_main * 0.45)
              + fut_rng.gauss(0, 12)) / 5) * 5
@@ -2118,6 +2418,7 @@ async def ib_task(monitor):
                 except Exception:
                     pass
         if not connected:
+            monitor.ib_connected = False
             monitor.badge = "接続なし"
             # 実況が再試行メッセージで埋まらないよう警告は5分に1回まで
             if time.monotonic() - last_warn >= 300:
@@ -2130,12 +2431,45 @@ async def ib_task(monitor):
             continue
         try:
             ib.reqMarketDataType(1)
+            monitor.ib_connected = True
             sub_version = monitor.sub_version
             contracts = {}
+            # 1銘柄の解決失敗で全候補を巻き添えにしない。失敗した銘柄は
+            # 購読状態にエラーを残し、ウォッチドッグが張り直しを試みる。
             for sym in monitor.subscription_symbols():
-                c = Stock(sym, "TSEJ", "JPY")
-                await ib.qualifyContractsAsync(c)
-                contracts[sym] = c
+                monitor._sub_entry(sym, sym, symbol_name(sym))
+                try:
+                    c = Stock(sym, "TSEJ", "JPY")
+                    await ib.qualifyContractsAsync(c)
+                    if not getattr(c, "conId", None):
+                        raise RuntimeError("契約を解決できなかった")
+                    contracts[sym] = c
+                except Exception as e:
+                    monitor.note_sub_error(sym, f"契約解決失敗: {e}")
+                    monitor.narrate(
+                        f"{sym} {symbol_name(sym) or ''} の契約解決に"
+                        f"失敗した（{e}）。他銘柄は継続し、"
+                        "この銘柄は自動で再試行する。")
+            # IB側の購読エラー（上限・権限など）を銘柄ごとに記録する。
+            # 無表示の原因が画面とログに残るようにするため。
+            seen_errors = set()
+
+            def on_ib_error(req_id, code, message, contract=None):
+                sym = getattr(contract, "symbol", None)
+                if not sym or code in (2104, 2106, 2158, 2107, 2108):
+                    return
+                monitor.note_sub_error(
+                    sym, f"IBエラー{code}: {message}")
+                if (sym, code) not in seen_errors:
+                    seen_errors.add((sym, code))
+                    monitor.narrate(
+                        f"{sym} の購読でIBエラー{code}：{message}。"
+                        "自動再購読を試みる。")
+
+            try:
+                ib.errorEvent += on_ib_error
+            except Exception:
+                pass
             try:
                 details = []
                 for _sym, _ex in (("N225", "OSE.JPN"),
@@ -2161,27 +2495,36 @@ async def ib_task(monitor):
                 monitor.narrate(
                     f"日経225先物の解決に失敗（{e}）。先物なしで続行する。")
             seen = {}
+            md_fallback_last = {}
+
+            def targets_for(sym):
+                # 同じ銘柄が複数候補の主役／同業を兼ねる場合は
+                # 該当する全エンジンへ配る
+                targets = []
+                if sym == "__futures__":
+                    targets.append((None, monitor.futures))
+                else:
+                    for e in monitor.engines:
+                        if e.config["symbol"] == sym:
+                            targets.append((e, e.main))
+                        if e.config["peerSymbol"] == sym:
+                            targets.append((None, e.peer))
+                return targets
 
             def make_handlers(sym):
                 def on_update(ticker):
-                    # 同じ銘柄が複数候補の主役／同業を兼ねる場合は
-                    # 該当する全エンジンへ配る
-                    targets = []
-                    if sym == "__futures__":
-                        targets.append((None, monitor.futures))
-                    else:
-                        for e in monitor.engines:
-                            if e.config["symbol"] == sym:
-                                targets.append((e, e.main))
-                            if e.config["peerSymbol"] == sym:
-                                targets.append((None, e.peer))
-                    if (ticker.bid and ticker.bid > 0) or \
-                            (ticker.ask and ticker.ask > 0):
+                    targets = targets_for(sym)
+                    bid = getattr(ticker, "bid", None)
+                    ask = getattr(ticker, "ask", None)
+                    if (bid and bid > 0) or (ask and ask > 0):
                         for _e, st in targets:
-                            st.on_quote(ticker.bid, ticker.ask)
+                            st.on_quote(bid, ask)
                     ticks = ticker.tickByTicks
                     idx = seen.get(id(ticker), 0)
-                    for tick in ticks[idx:]:
+                    new_ticks = ticks[idx:]
+                    if new_ticks:
+                        monitor.note_tick(sym, "tbt")
+                    for tick in new_ticks:
                         price = getattr(tick, "price", None)
                         size = getattr(tick, "size", 0)
                         if price:
@@ -2197,14 +2540,78 @@ async def ib_task(monitor):
 
                 return on_update
 
-            tickers = []
-            for key, contract in contracts.items():
+            def make_md_handler(sym):
+                """market data 側のフォールバック。
+
+                旧版は tick-by-tick にしかハンドラを付けておらず、
+                その購読が死ぬと価格が一切出なかった。market data の
+                最終値が来ていれば、約定tickが無い間だけ出来高0で
+                価格表示を維持する（VWAP・出来高は汚さない）。
+                """
+                def on_md(ticker):
+                    bid = getattr(ticker, "bid", None)
+                    ask = getattr(ticker, "ask", None)
+                    last = getattr(ticker, "last", None)
+                    has_quote = bool((bid and bid > 0)
+                                     or (ask and ask > 0))
+                    has_last = bool(last and last == last and last > 0)
+                    if not has_quote and not has_last:
+                        return
+                    monitor.note_tick(sym, "quote")
+                    targets = targets_for(sym)
+                    if has_quote:
+                        for _e, st in targets:
+                            st.on_quote(bid, ask)
+                    if not has_last:
+                        return
+                    entry = monitor.subscriptions.get(sym, {})
+                    last_tbt = entry.get("last_tbt_at")
+                    tbt_stale = (
+                        last_tbt is None
+                        or (monitor.clock.now() - last_tbt)
+                        .total_seconds() > 60)
+                    if not tbt_stale:
+                        return
+                    now_mono = time.monotonic()
+                    if now_mono - md_fallback_last.get(sym, 0) < 5:
+                        return
+                    md_fallback_last[sym] = now_mono
+                    for e, st in targets:
+                        if e is not None:
+                            e.on_main_trade(last, 0)
+                        else:
+                            st.on_trade(
+                                monitor.clock.now(),
+                                monitor.clock.minutes_since_open(),
+                                last, 0)
+
+                return on_md
+
+            def subscribe(key, contract):
                 md_ticker = ib.reqMktData(contract, "", False, False)
-                tickers.append(md_ticker)
+                md_ticker.updateEvent += make_md_handler(key)
+                tickers = {"md": md_ticker, "tbt": {}}
+                handler = make_handlers(key)
                 for tick_type in ("AllLast", "BidAsk"):
                     t = ib.reqTickByTickData(contract, tick_type, 0, False)
-                    t.updateEvent += make_handlers(key)
-                    tickers.append(t)
+                    t.updateEvent += handler
+                    tickers["tbt"][tick_type] = t
+                monitor.note_subscribed(
+                    key, key if key != "__futures__" else "N225",
+                    symbol_name(key))
+                return tickers
+
+            tickers_by_key = {}
+            for key, contract in contracts.items():
+                try:
+                    tickers_by_key[key] = subscribe(key, contract)
+                except Exception as e:
+                    monitor.note_sub_error(key, f"購読失敗: {e}")
+                    monitor.narrate(
+                        f"{key} の購読に失敗した（{e}）。"
+                        "自動再購読を試みる。")
+            tickers = [t for group in tickers_by_key.values()
+                       for t in [group["md"], *group["tbt"].values()]]
             await asyncio.sleep(3)
             md_types = [t.marketDataType for t in tickers
                         if t.marketDataType]
@@ -2222,12 +2629,58 @@ async def ib_task(monitor):
                     monitor.narrate(
                         "候補銘柄が変わった。購読を張り替える。")
                     break
+                # 購読ウォッチドッグ: 取引時間内にtickが来ない銘柄は
+                # その銘柄だけ張り直す（無表示のまま放置しない）。
+                now = monitor.clock.now()
+                minutes = monitor.clock.minutes_since_open()
+                watch_syms = monitor.subscription_symbols()
+                if "__futures__" in contracts:
+                    watch_syms = watch_syms + ["__futures__"]
+                for sym in watch_syms:
+                    entry = monitor._sub_entry(
+                        sym, sym if sym != "__futures__" else "N225",
+                        symbol_name(sym))
+                    if not subscription_stale(entry, now, minutes):
+                        continue
+                    entry["last_attempt_at"] = now
+                    entry["resubscribes"] += 1
+                    label = entry["symbol"] + (
+                        f" {symbol_name(sym)}" if symbol_name(sym) else "")
+                    monitor.narrate(
+                        f"{label} のデータが"
+                        "来ていない。購読を張り直す"
+                        f"（{entry['resubscribes']}回目）。")
+                    try:
+                        contract = contracts.get(sym)
+                        if contract is None:
+                            contract = Stock(sym, "TSEJ", "JPY")
+                            await ib.qualifyContractsAsync(contract)
+                            if not getattr(contract, "conId", None):
+                                raise RuntimeError(
+                                    "契約を解決できなかった")
+                            contracts[sym] = contract
+                            tickers_by_key[sym] = subscribe(sym, contract)
+                        else:
+                            tickers_by_key[sym] = resubscribe_symbol(
+                                ib, contract, make_handlers(sym),
+                                make_md_handler(sym))
+                            monitor.note_subscribed(
+                                sym,
+                                sym if sym != "__futures__" else "N225",
+                                symbol_name(sym))
+                    except Exception as e:
+                        monitor.note_sub_error(sym, f"再購読失敗: {e}")
+                        monitor.narrate(
+                            f"{sym} の再購読に失敗した（{e}）。"
+                            "間隔を空けて再試行する。")
                 await asyncio.sleep(5)
+            monitor.ib_connected = False
             monitor.badge = "接続なし"
             monitor.narrate("IB Gateway との接続が切れた。再接続を試みる。")
             await asyncio.sleep(backoff)
             backoff = min(backoff * 2, 30)
         except Exception as e:
+            monitor.ib_connected = False
             monitor.badge = "接続なし"
             if time.monotonic() - last_warn >= 300:
                 last_warn = time.monotonic()
@@ -2293,10 +2746,117 @@ async def broadcast_task(monitor):
         await asyncio.sleep(0.5)
 
 
+def _port_listeners(port):
+    """port を LISTEN している pid 一覧（lsof が無ければ空）。"""
+    try:
+        r = subprocess.run(
+            ["lsof", "-ti", f"tcp:{port}", "-sTCP:LISTEN"],
+            capture_output=True, text=True, timeout=5)
+    except Exception:
+        return []
+    pids = []
+    for tok in r.stdout.split():
+        try:
+            pids.append(int(tok))
+        except ValueError:
+            pass
+    return pids
+
+
+def _is_own_server_process(pid):
+    """pid が本アプリ（daytrade-monitor の server.py）かを確認する。
+
+    ポートを掴んでいる無関係なプロセスは決して殺さない。
+    """
+    try:
+        r = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True, text=True, timeout=5)
+    except Exception:
+        return False
+    cmd = r.stdout.strip()
+    if "server.py" not in cmd:
+        return False
+    if "daytrade" in cmd:
+        return True
+    # 手動起動（.venv/bin/python server.py）はコマンドラインに
+    # アプリ名が出ないことがあるため、作業ディレクトリでも確認する
+    try:
+        r = subprocess.run(
+            ["lsof", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+            capture_output=True, text=True, timeout=5)
+    except Exception:
+        return False
+    for line in r.stdout.splitlines():
+        if line.startswith("n"):
+            cwd = line[1:].rstrip("/")
+            return cwd.endswith(("daytrade-monitor",
+                                 "daytrade-monitor-app"))
+    return False
+
+
+def clear_stale_server():
+    """残留した旧サーバーが新UIを塞がないよう、起動前に片付ける。
+
+    2026-12-15、自己更新の取得失敗＋旧プロセス残留で古い画面が
+    表示された。launchd 経由でも手動起動でも効くよう、サーバー
+    自身が起動時に、自アプリと確認できた残留プロセスだけを
+    終了させ、ポートが空くまで待ってから bind する。
+    """
+    own = os.getpid()
+    stale = []
+    for port in (HTTP_PORT, WS_PORT):
+        for pid in _port_listeners(port):
+            if pid != own and pid not in stale:
+                if _is_own_server_process(pid):
+                    stale.append(pid)
+                else:
+                    print(f"ポート{port}は別プロセス（pid {pid}）が"
+                          "使用中。本アプリではないため触らない。",
+                          flush=True)
+    if not stale:
+        return
+    print(f"旧サーバープロセス {stale} を終了して引き継ぐ。",
+          flush=True)
+    for pid in stale:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        if not any(_port_listeners(p) for p in (HTTP_PORT, WS_PORT)):
+            return
+        time.sleep(0.2)
+    # SIGTERM で終わらなければ、自アプリと再確認できたものだけ強制終了
+    for pid in stale:
+        if _is_own_server_process(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+    deadline = time.monotonic() + 3
+    while time.monotonic() < deadline:
+        if not any(_port_listeners(p) for p in (HTTP_PORT, WS_PORT)):
+            return
+        time.sleep(0.2)
+    print("警告: ポートがまだ空いていない。bind で失敗する可能性がある。",
+          flush=True)
+
+
 def start_http_server():
     class Handler(SimpleHTTPRequestHandler):
         def __init__(self, *args, **kwargs):
             super().__init__(*args, directory=STATIC_DIR, **kwargs)
+
+        def end_headers(self):
+            # 古い index.html がブラウザキャッシュから出て新UIを
+            # 塞がないよう、常に再取得させる
+            self.send_header("Cache-Control",
+                             "no-store, no-cache, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
+            super().end_headers()
 
         def log_message(self, *args):
             pass
@@ -2317,8 +2877,10 @@ async def main_async(args):
             print("15:40を過ぎているため起動しない。")
             return
     await asyncio.to_thread(self_update)
+    await asyncio.to_thread(clear_stale_server)
     MONITOR = Monitor(sim=args.sim, speed=args.speed)
     start_http_server()
+    print(f"バージョン: {APP_VERSION}", flush=True)
     print(f"表示: http://127.0.0.1:{HTTP_PORT}  (WebSocket: {WS_PORT})")
     print("シミュレーション" if args.sim
           else "IB Gateway ライブ接続（読み取り専用）")
