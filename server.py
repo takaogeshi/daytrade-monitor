@@ -1955,6 +1955,7 @@ class Monitor:
         self.key_events = []       # {time, symbol, name, kind, text}
         self.active_index = 0
         self.record_written = False
+        self.bars_saved = False
         self.sub_version = 0       # IB購読集合の世代
         # 銘柄ごとの購読状態（画面表示と自動再購読の判断材料）
         self.subscriptions = {}
@@ -2742,6 +2743,44 @@ async def ib_task(monitor):
                         monitor.narrate(
                             f"{sym} の再購読に失敗した（{e}）。"
                             "間隔を空けて再試行する。")
+                # 大引後: 候補銘柄の1分足をIBから収集して保存（答え合わせ用）
+                if (now.time() >= datetime.time(15, 32)
+                        and not monitor.bars_saved):
+                    monitor.bars_saved = True
+                    bars_all = {}
+                    for e in monitor.engines:
+                        sym = e.config["symbol"]
+                        contract = contracts.get(sym)
+                        if contract is None:
+                            continue
+                        try:
+                            bars = await ib.reqHistoricalDataAsync(
+                                contract, "", "1 D", "1 min",
+                                "TRADES", True)
+                            bars_all[sym] = [
+                                {"time": str(b.date), "open": b.open,
+                                 "high": b.high, "low": b.low,
+                                 "close": b.close, "volume": b.volume}
+                                for b in bars]
+                        except Exception as e2:
+                            monitor.narrate(
+                                f"{sym} の分足収集に失敗した（{e2}）。")
+                    if bars_all:
+                        try:
+                            os.makedirs(RECORDS_DIR, exist_ok=True)
+                            path = os.path.join(
+                                RECORDS_DIR, "bars-" + now.strftime(
+                                    "%Y-%m-%d") + ".json")
+                            with open(path, "w", encoding="utf-8") as fh:
+                                json.dump(bars_all, fh,
+                                          ensure_ascii=False)
+                            monitor.narrate(
+                                "候補銘柄の1分足を保存した："
+                                + "、".join(
+                                    f"{k} {len(v)}本"
+                                    for k, v in bars_all.items()))
+                        except OSError as e2:
+                            monitor.narrate(f"分足の保存に失敗した（{e2}）。")
                 await asyncio.sleep(5)
             monitor.ib_connected = False
             monitor.badge = "接続なし"
@@ -2799,7 +2838,7 @@ async def broadcast_task(monitor):
                 path = monitor.write_record()
                 if path:
                     monitor.narrate(f"答え合わせ記録を保存した：{path}")
-            if AUTO_MODE and t >= datetime.time(15, 40):
+            if AUTO_MODE and t >= datetime.time(15, 45):
                 monitor.write_record()
                 print("15:40 自動終了")
                 os._exit(0)
