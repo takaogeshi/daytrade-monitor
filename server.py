@@ -455,6 +455,56 @@ class Engine:
             return None
         return (m.price - past[1]) / dt * 60.0
 
+    def _plateau_warning(self, minutes):
+        """高止まり／安止まりの持続を検出する（2026-12-16の教訓）。
+
+        後場に「下がる」と山を張って下がらず、売りを積み増して
+        前場の利益を返した。「下がらないこと自体が情報」を実況し、
+        逆張りの時間切れを思い出させる規律リマインダーであって、
+        方向予測ではない。閾値は未検証の仮置きで、実地の記録で
+        較正する。固定時刻の区切りではなく、直近30分の持続で見る。
+        戻り値: ("high"|"low", 持続分) または None。
+        """
+        m = self.main
+        if minutes < 60 or not m.price or not m.open_price:
+            return None
+        cur = int(math.floor(minutes))
+        bars = [m.bars[mi] for mi in range(cur - 30, cur + 1)
+                if mi in m.bars]
+        if len(bars) < 20:
+            return None
+        span = bars[-1][0] - bars[0][0]
+        # 昼休みを跨ぐと分が欠ける。欠けが多い窓は持続と数えない
+        if span < 25 or len(bars) < span * 0.7:
+            return None
+        win_high = max(b[2] for b in bars)
+        win_low = min(b[3] for b in bars)
+        first_close = bars[0][4]
+        min_close = min(b[4] for b in bars)
+        max_close = max(b[4] for b in bars)
+        ret_open = (m.price / m.open_price - 1) * 100
+        vwap = m.vwap
+        # 高止まり: 高値圏に張り付き、30分前から下げておらず、
+        # 途中で崩れてもいない。複合サイン成立中は売り検討が
+        # 優先するので出さない。
+        if (ret_open >= 0.3
+                and m.price >= win_high * 0.996
+                and m.price >= first_close * 0.998
+                and min_close >= first_close * 0.995
+                and (vwap is None or m.price > vwap)
+                and not self.composite.get("complete")):
+            return ("high", span)
+        # 安止まり（鏡像）: 上がらないこと自体が買い向かいの警戒
+        if (ret_open <= -0.3
+                and m.price <= win_low * 1.004
+                and m.price <= first_close * 1.002
+                and max_close <= first_close * 1.005
+                and (vwap is None or m.price < vwap)
+                and not self.composite.get("mirror", {})
+                .get("complete")):
+            return ("low", span)
+        return None
+
     def _announcer_tick(self, aux):
         """状態・速度・約定方向・乖離・複合サインから実況文を生成する。
 
@@ -570,6 +620,25 @@ class Engine:
                 "下げに入ったように見える。でも4条件が揃うまでは"
                 "まだわからない。",
             ]), "dip_move", cooldown=180)
+
+        # 高止まり／安止まり（持続そのものが情報。逆張りの時間切れ）
+        plateau = self._plateau_warning(minutes)
+        if plateau:
+            kind, span = plateau
+            if kind == "high":
+                self.announce(
+                    f"高止まりが約{span}分続いている。"
+                    "下がらないこと自体が情報で、売り向かう読みは"
+                    "時間切れに近い。足し売りはしないで、"
+                    "撤退条件を確認。まだ下がるとは言えない。",
+                    "plateau_high", cooldown=900)
+            else:
+                self.announce(
+                    f"安止まりが約{span}分続いている。"
+                    "上がらないこと自体が情報で、買い向かう読みは"
+                    "時間切れに近い。足し買いはしないで、"
+                    "撤退条件を確認。まだ上がるとは言えない。",
+                    "plateau_low", cooldown=900)
 
         # ハートビート（HEARTBEAT_SEC秒ごとに必ず出す。現在値・速度・
         # 約定方向・型適合・複合サインを毎回含める）。イベント実況に
